@@ -29,11 +29,36 @@ node test/post_fixture.js > out.mp4
 
 ## API
 
-- `POST /v1/renders?mode=full|stream|plan` — see docs/AUDIO_SEAM.md for the body.
+- `POST /v1/renders?mode=stream|full|plan` — see docs/AUDIO_SEAM.md for the body.
+  `stream` = chunked fragmented MP4 while rendering; `full` = finished faststart MP4.
+- `POST /v1/jobs` → 202 `{jobId}`; `GET /v1/jobs/:id`; `GET /v1/jobs/:id/video`
 - `GET /v1/avatars`, `GET /v1/avatars/:name/manifest`
 - `GET /health`, `GET /health/ready`
 
 Auth: `X-API-Key` (env `DJEENI_API_KEYS`; empty = disabled for dev).
+
+### Playing the stream in a browser (MSE)
+
+Chunked fMP4 in a bare `<video src>` breaks Safari — feed it through MediaSource
+(ManagedMediaSource on iOS 17.1+; older iOS: fall back to `mode=full`, the render
+finishes in a few seconds anyway):
+
+```js
+const ms = new (window.ManagedMediaSource || window.MediaSource)();
+video.src = URL.createObjectURL(ms);
+ms.addEventListener('sourceopen', async () => {
+  const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+  const r = await fetch('/v1/renders?mode=stream', { method: 'POST', headers, body });
+  const reader = r.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await new Promise((ok) => { sb.addEventListener('updateend', ok, { once: true }); sb.appendBuffer(value); });
+  }
+  ms.endOfStream();
+});
+video.play();
+```
 
 ## Tests
 

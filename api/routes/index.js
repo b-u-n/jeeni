@@ -4,6 +4,7 @@
 import HyperExpress from 'hyper-express';
 import avatarsRoutes from './avatars.js';
 import rendersRoutes from './renders.js';
+import jobsRoutes from './jobs.js';
 import * as libraries from '../services/libraries.js';
 import { poolReady } from '../services/renderPool.js';
 import config from '../utils/config.js';
@@ -23,5 +24,6 @@ router.get('/health/ready', (req, res) => {
 
 router.use('/v1/avatars', avatarsRoutes);
 router.use('/v1/renders', rendersRoutes);
+router.use('/v1/jobs', jobsRoutes);
 
 export default router;

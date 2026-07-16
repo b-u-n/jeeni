@@ -11,6 +11,7 @@ guarantees, masks precomputed offline.
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -36,8 +37,10 @@ def _pingpong(i: int, n: int) -> int:
     return k if k < n else per - k
 
 
-def _open_ffmpeg(audio_path: str, output_path: str, w: int, h: int, degrade: bool):
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+def _open_ffmpeg(audio_path: str, output_path: str | None, w: int, h: int, degrade: bool):
+    """output_path=None → fragmented MP4 (CMAF) on stdout: empty_moov emits the init
+    segment immediately, frag_keyframe + GOP 12 → one fragment per 0.48s, zerolatency
+    (no B-frames) for MSE-appendable low-latency chunks. Else: whole faststart file."""
     if degrade:
         dw, dh = (int(w * DEGRADE_SCALE) // 2) * 2, (int(h * DEGRADE_SCALE) // 2) * 2
         vf = ["-vf", f"scale={dw}:{dh}:flags=bilinear,noise=alls=8:allf=t"]
@@ -45,13 +48,22 @@ def _open_ffmpeg(audio_path: str, output_path: str, w: int, h: int, degrade: boo
     else:
         vf = []
         crf = "20"
-    cmd = [
+    common = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
         "-i", audio_path, *vf,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", output_path,
+        "-c:a", "aac", "-b:a", "192k",
     ]
+    if output_path is None:
+        cmd = common + [
+            "-tune", "zerolatency", "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "-shortest", "pipe:1",
+        ]
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    cmd = common + ["-movflags", "+faststart", "-shortest", output_path]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
@@ -62,18 +74,37 @@ def composite(
     chin_schedule: list[dict],    # same length — drives ONLY the jaw warp
     node_track: list[int],        # lip-library node per output frame (poseBins.js)
     lip_frames: dict,             # lip_pack.load_library()[1]
-    output_path: str,
+    output_path: str | None,      # None → stream fMP4 via on_chunk
     boxes: list,                  # per backing frame (y1, y2, x1, x2)
     mouth_centers: np.ndarray,    # per backing frame, full-frame px
     mouth_rolls: np.ndarray,      # per backing frame, degrees
     mouth_gain: float = 1.0,
     degrade: bool = False,
+    on_chunk=None,                # stream mode: called with each ffmpeg stdout chunk;
+                                  # blocking here backpressures the whole pipeline
 ) -> dict:
     t0 = time.perf_counter()
     N = len(frames)
     h, w = frames[0].shape[:2]
     lip_pack.FALLBACKS = 0
     ffmpeg = _open_ffmpeg(audio_path, output_path, w, h, degrade)
+
+    # Stream mode: relay ffmpeg's stdout from a thread — writing frames to stdin
+    # while nobody drains stdout would deadlock once the OS pipe fills.
+    relay_err: list[BaseException] = []
+    relay = None
+    if output_path is None:
+        def _relay():
+            try:
+                while True:
+                    chunk = ffmpeg.stdout.read(65536)
+                    if not chunk:
+                        break
+                    on_chunk(chunk)
+            except BaseException as e:  # noqa: BLE001 — surfaced after wait()
+                relay_err.append(e)
+        relay = threading.Thread(target=_relay, daemon=True)
+        relay.start()
 
     # Per-node resting corner spread (from each node's sil entry) — SPREAD_CLAMP ref.
     _rest_spread: dict[int, float] = {}
@@ -193,8 +224,12 @@ def composite(
             bg[y1:y2, x1:x2] = np.clip(m * pr + (1 - m) * box, 0, 255).astype(np.uint8)
             ffmpeg.stdin.write(bg.tobytes())
         ffmpeg.stdin.close()
+        if relay is not None:
+            relay.join()
         if ffmpeg.wait() != 0:
             raise RuntimeError("ffmpeg encode failed")
+        if relay_err:
+            raise RuntimeError(f"fragment relay failed: {relay_err[0]}")
     finally:
         if ffmpeg.poll() is None:
             ffmpeg.kill()

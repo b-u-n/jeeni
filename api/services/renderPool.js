@@ -1,9 +1,15 @@
 /**
  * @fileoverview Python compositor worker pool. Spawns config.workers persistent
- * processes (render/worker.py), speaks newline-delimited JSON over stdin/stdout
- * (Phase 2 upgrades the result channel to framed binary fMP4 fragments), dispatches
- * jobs FIFO to idle workers, respawns on crash. Timeout/abort pattern follows
- * meadowbee's interviewRunpod.js runsync client.
+ * processes (render/worker.py). Jobs go in as newline-delimited JSON on stdin; ALL
+ * worker output is framed binary on stdout:
+ *
+ *     frame = 4-byte BE length | 1-byte type | body
+ *     'J' = JSON control (ready / result / error), 'F' = fMP4 fragment bytes
+ *
+ * Backpressure: pausing the child's stdout stream lets the OS pipe fill, which
+ * blocks the worker's relay thread → ffmpeg → compositor. dispatch() is FIFO;
+ * crashed workers respawn; hung jobs die by timeout (stream stalls are the route's
+ * watchdog via handle.abort()).
  */
 import { spawn } from 'child_process';
 import path from 'path';
@@ -12,15 +18,15 @@ import config from '../utils/config.js';
 import { getAvatar } from './libraries.js';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const JOB_TIMEOUT_MS = 120000;
+const JOB_TIMEOUT_MS = 300000;
 
 /** @type {Array<{proc, ready, busy, buf, current}>} */
 const workers = [];
-/** FIFO of {job, resolve, reject, timer} */
+/** FIFO of job items */
 const queue = [];
+let shuttingDown = false;
 
 function lipsDirFor() {
-  // Phase 1: one avatar per pod; the worker loads a single library at boot.
   const avatar = getAvatar(config.avatars[0]);
   return avatar ? avatar.lipsDir : null;
 }
@@ -32,30 +38,43 @@ function dispatch() {
   const item = queue.shift();
   w.busy = true;
   w.current = item;
+  item.worker = w;
   item.timer = setTimeout(() => {
-    // Hung job: kill the worker (respawn handles recovery), fail the request.
     try { w.proc.kill(); } catch { /* already dead */ }
   }, JOB_TIMEOUT_MS);
   w.proc.stdin.write(`${JSON.stringify(item.job)}\n`);
 }
 
-function handleLine(w, line) {
+function finish(w, err, stats) {
+  const item = w.current;
+  if (!item) return;
+  clearTimeout(item.timer);
+  w.busy = false;
+  w.current = null;
+  if (err) item.reject(err);
+  else item.resolve(stats);
+  dispatch();
+}
+
+function handleFrame(w, kind, body) {
+  if (kind === 0x46 /* 'F' */) {
+    if (w.current?.onFragment) {
+      const keepGoing = w.current.onFragment(body);
+      if (keepGoing === false) w.proc.stdout.pause();
+    }
+    return;
+  }
+  // 'J' control
   let msg;
-  try { msg = JSON.parse(line); } catch { return; }
+  try { msg = JSON.parse(body.toString('utf8')); } catch { return; }
   if (msg.ready) {
     w.ready = true;
     console.info(`[pool] worker ready (${msg.libFrames} lip frames)`);
     dispatch();
     return;
   }
-  const item = w.current;
-  if (!item) return;
-  clearTimeout(item.timer);
-  w.busy = false;
-  w.current = null;
-  if (msg.ok) item.resolve(msg.stats);
-  else item.reject(new Error(msg.error || 'render failed'));
-  dispatch();
+  if (msg.ok) finish(w, null, msg.stats);
+  else finish(w, new Error(msg.error || 'render failed'), null);
 }
 
 function spawnWorker() {
@@ -69,25 +88,23 @@ function spawnWorker() {
     env: { ...process.env, DJEENI_LIPS_DIR: lipsDir },
     stdio: ['pipe', 'pipe', 'inherit'],
   });
-  const w = { proc, ready: false, busy: false, buf: '', current: null };
+  const w = { proc, ready: false, busy: false, buf: Buffer.alloc(0), current: null };
   proc.stdout.on('data', (chunk) => {
-    w.buf += chunk.toString('utf8');
-    let nl;
-    while ((nl = w.buf.indexOf('\n')) >= 0) {
-      const line = w.buf.slice(0, nl).trim();
-      w.buf = w.buf.slice(nl + 1);
-      if (line) handleLine(w, line);
+    w.buf = w.buf.length ? Buffer.concat([w.buf, chunk]) : chunk;
+    while (w.buf.length >= 4) {
+      const len = w.buf.readUInt32BE(0);
+      if (w.buf.length < 4 + len) break;
+      const kind = w.buf[4];
+      const body = w.buf.subarray(5, 4 + len);
+      w.buf = w.buf.subarray(4 + len);
+      handleFrame(w, kind, body);
     }
   });
   proc.on('exit', (code) => {
     console.error(`[pool] worker exited (${code})`);
     const idx = workers.indexOf(w);
     if (idx >= 0) workers.splice(idx, 1);
-    if (w.current) {
-      clearTimeout(w.current.timer);
-      w.current.reject(new Error('render worker died'));
-    }
-    // Respawn unless shutting down.
+    finish(w, new Error('render worker died'), null);
     if (!shuttingDown) {
       const nw = spawnWorker();
       if (nw) workers.push(nw);
@@ -96,11 +113,8 @@ function spawnWorker() {
   return w;
 }
 
-let shuttingDown = false;
-
 export async function startPool() {
-  const n = config.workers;
-  for (let i = 0; i < n; i += 1) {
+  for (let i = 0; i < config.workers; i += 1) {
     const w = spawnWorker();
     if (w) workers.push(w);
   }
@@ -108,7 +122,6 @@ export async function startPool() {
     console.error('[pool] started with ZERO workers — renders will fail');
     return;
   }
-  // Wait for at least one ready worker (library load).
   await new Promise((resolve) => {
     const check = setInterval(() => {
       if (workers.some((w) => w.ready)) { clearInterval(check); resolve(); }
@@ -121,12 +134,27 @@ export function poolReady() {
   return workers.some((w) => w.ready);
 }
 
-/** Run one render job. Resolves with the worker's stats. */
-export function runJob(job) {
-  return new Promise((resolve, reject) => {
-    queue.push({ job, resolve, reject, timer: null });
+/**
+ * Run one render job.
+ * @param {object} job worker job JSON (outPath null = stream)
+ * @param {(buf: Buffer) => boolean|void} [onFragment] stream mode: receives each
+ *        fragment chunk; return false to pause the worker until handle.resume()
+ * @returns {{promise: Promise<object>, resume: () => void, abort: () => void}}
+ */
+export function runJob(job, onFragment = null) {
+  let item;
+  const promise = new Promise((resolve, reject) => {
+    item = { job, resolve, reject, timer: null, worker: null, onFragment };
+    queue.push(item);
     dispatch();
   });
+  return {
+    promise,
+    resume() { item.worker?.proc.stdout.resume(); },
+    abort() {
+      try { item.worker?.proc.kill(); } catch { /* fine */ }
+    },
+  };
 }
 
 process.on('exit', () => {
