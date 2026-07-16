@@ -1,0 +1,23 @@
+{
+  "name": "djeeni",
+  "version": "0.1.0",
+  "description": "Talking-avatar video compositing API — prerendered pathing only",
+  "main": "api/bootstrap.js",
+  "type": "module",
+  "scripts": {
+    "start": "node api/bootstrap.js",
+    "dev": "MB_DEBUG=1 node api/bootstrap.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@google-cloud/storage": "^7.21.0",
+    "dotenv": "^16.4.5",
+    "hyper-express": "^6.17.3",
+    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.68.0"
+  },
+  "overrides": {
+    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.68.0"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

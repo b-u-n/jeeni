@@ -1,0 +1,44 @@
+# djeeni
+
+Talking-avatar **video compositing** API — prerendered pathing only. Input: avatar +
+audio + phoneme timings (from a separate audio service). Output: a talking-avatar
+video, streamed (fMP4), whole-file, or as a client-compositing plan.
+
+No runtime TTS, no runtime GAN, no runtime landmark models. The heavy lifting happened
+offline (see `generation/`); the runtime is a planner walk + schedule (Node) and a pure
+pixel engine (Python workers).
+
+- **docs/ARCHITECTURE.md** — process model, data flow, scale design.
+- **docs/PIPELINE_INVARIANTS.md** — the frozen v36 recipe every change must preserve.
+- **docs/AUDIO_SEAM.md** — the audio-service contract (`phonemes[]`/`visemes[]`).
+- **generation/** — offline avatar-library workflow (own README; GPU box).
+
+## Run (dev)
+
+```bash
+npm ci
+pip install -r render/requirements.txt   # or point DJEENI_PYTHON at a venv that has numpy+cv2
+cp .env.example .env                     # set DJEENI_BACKING_DIR / DJEENI_LIPS_DIR / DJEENI_MOUTH_CACHE
+npm run dev
+```
+
+```bash
+# render the checked-in fixture (whole file):
+node test/post_fixture.js > out.mp4
+```
+
+## API
+
+- `POST /v1/renders?mode=full|stream|plan` — see docs/AUDIO_SEAM.md for the body.
+- `GET /v1/avatars`, `GET /v1/avatars/:name/manifest`
+- `GET /health`, `GET /health/ready`
+
+Auth: `X-API-Key` (env `DJEENI_API_KEYS`; empty = disabled for dev).
+
+## Tests
+
+```bash
+node --test test/                        # golden: JS scheduler === Python reference
+python test/golden/generate_golden.py    # regenerate vectors (needs the prototype venv)
+python test/ab_compare.py                # pixel parity vs the mouth-video-fixes prototype
+```

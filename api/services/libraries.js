@@ -1,0 +1,110 @@
+/**
+ * @fileoverview Avatar library registry. Loads each avatar's backing manifest
+ * (clips.json graph + angles.json home pose) into memory at boot and knows where the
+ * on-disk assets live (backing mp4s + sidecars, lips pack/PNG library).
+ *
+ * Sources, in precedence order:
+ *   1. Dev overrides: DJEENI_BACKING_DIR / DJEENI_LIPS_DIR point straight at existing
+ *      local libraries (meadowbee-interviews backing lib, prototype lip library) —
+ *      Phase-1 development without GCS or packing.
+ *   2. The local data dir (config.dataDir/avatars/<name>/<version>/...), synced from
+ *      GCS at boot (Phase 3).
+ */
+import fs from 'fs';
+import path from 'path';
+import config from '../utils/config.js';
+
+/** name -> {name, backingDir, lipsDir, manifest, angles, homeNode, clipSecs, dLevels, index} */
+const registry = new Map();
+
+function loadBackingManifest(backingDir) {
+  const man = JSON.parse(fs.readFileSync(path.join(backingDir, 'clips.json'), 'utf8'));
+  // Index: `${startId}:${d}` -> [clips] (same shape as meadowbee's Planner.load).
+  const index = new Map();
+  const ds = new Set();
+  for (const c of man.clips) {
+    const key = `${Number(c.start_id)}:${Number(c.d)}`;
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(c);
+    ds.add(Number(c.d));
+  }
+  let home = [-0.56, 6.44];
+  try {
+    const am = JSON.parse(fs.readFileSync(path.join(backingDir, '..', 'angles.json'), 'utf8'));
+    const hp = am.home_pose_deg || {};
+    home = [hp.yaw ?? home[0], hp.pitch ?? home[1]];
+  } catch { /* keep default */ }
+  let homeNode = 0;
+  let best = Infinity;
+  man.angles.forEach((a, i) => {
+    const c = (a[0] - home[0]) ** 2 + (a[1] - home[1]) ** 2;
+    if (c < best) { best = c; homeNode = i; }
+  });
+  return {
+    manifest: man,
+    angles: man.angles,
+    clipSecs: Number(man.clip_secs ?? 3.0),
+    dLevels: [...ds].sort((a, b) => a - b),
+    index,
+    homeNode,
+  };
+}
+
+function resolveDirs(name) {
+  if (process.env.DJEENI_BACKING_DIR && process.env.DJEENI_LIPS_DIR) {
+    return { backingDir: process.env.DJEENI_BACKING_DIR, lipsDir: process.env.DJEENI_LIPS_DIR };
+  }
+  const base = path.join(config.dataDir, 'avatars', name);
+  // pick highest version dir present
+  let version = null;
+  try {
+    version = fs.readdirSync(base).filter((d) => !d.startsWith('.')).sort().pop() || null;
+  } catch { /* absent */ }
+  if (!version) return null;
+  return {
+    backingDir: path.join(base, version, 'backing'),
+    lipsDir: path.join(base, version, 'lips'),
+  };
+}
+
+export async function bootLibraries() {
+  for (const name of config.avatars) {
+    const dirs = resolveDirs(name);
+    if (!dirs || !fs.existsSync(path.join(dirs.backingDir, 'clips.json'))) {
+      console.error(`[libraries] avatar '${name}' not found locally (backing clips.json missing) — skipping`);
+      continue;
+    }
+    const backing = loadBackingManifest(dirs.backingDir);
+    // Lip-library pose bins (lips.json "nodes") — the node track selects among THESE,
+    // not the backing angles (same 12 head nodes for businesswoman55, but the lip
+    // manifest is authoritative). Only the key is kept; the frames stay in Python.
+    let lipNodes = [];
+    try {
+      const lm = JSON.parse(fs.readFileSync(path.join(dirs.lipsDir, 'lips.json'), 'utf8'));
+      lipNodes = lm.nodes || [];
+    } catch {
+      console.error(`[libraries] '${name}': lips.json unreadable — node track will be single-bin`);
+    }
+    registry.set(name, { name, ...dirs, ...backing, lipNodes });
+    console.info(`[libraries] loaded '${name}': ${backing.manifest.clips.length} clips, `
+      + `${backing.angles.length} nodes, d-levels [${backing.dLevels.join(',')}]`);
+  }
+}
+
+export function getAvatar(name) {
+  return registry.get(name) || null;
+}
+
+export function listAvatars() {
+  return [...registry.values()].map((a) => ({
+    name: a.name,
+    nodes: a.angles.length,
+    dLevels: a.dLevels,
+    clipSecs: a.clipSecs,
+    clips: a.manifest.clips.length,
+  }));
+}
+
+export function ready() {
+  return registry.size > 0;
+}
