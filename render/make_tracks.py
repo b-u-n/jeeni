@@ -21,6 +21,7 @@ import numpy as np
 
 def make(backing_dir: str, out_file: str | None = None,
          mouth_cache: str | None = None) -> None:
+    mouth_cache = mouth_cache or os.environ.get("DJEENI_MOUTH_CACHE")
     d = Path(backing_dir)
     man = json.loads((d / "clips.json").read_text())
     out = {}

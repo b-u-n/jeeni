@@ -1,0 +1,13 @@
+# Local prototype deps (torch/torchvision/torchaudio installed separately from the
+# cu128 index — see README). Versions mirror meadowbee-interviews requirements-worker.txt
+# where they overlap, so behavior matches the worker image.
+kokoro>=0.9.4
+soundfile==0.12.1
+opencv-python==4.9.0.80
+numpy<2
+librosa==0.10.1
+face-alignment==1.4.1
+# needed to import meadowbee-interviews' app.config (BackingPlanner dependency)
+pydantic[email]==2.5.3
+pydantic-settings==2.1.0
+python-dotenv==1.0.0
