@@ -124,7 +124,10 @@ def composite(
                 p, pmask, ex = lf
                 pr = cv2.resize(p, (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
                 if pmask is not None:
-                    mm = cv2.resize(pmask, (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+                    # masks arrive as raw uint8 (mmap view or PNG); normalize BEFORE
+                    # the resize — float interpolation, same math as the prototype.
+                    mm = cv2.resize(pmask.astype(np.float32) / 255.0, (W, H),
+                                    interpolation=cv2.INTER_LINEAR)
                 else:
                     raise RuntimeError("lip frame without mask — masks are mandatory")
                 if ex.get("mouth"):

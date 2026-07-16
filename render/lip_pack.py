@@ -1,13 +1,20 @@
 """Lip library loading + frame picking — runtime port of
 mouth-video-fixes/prototype/lip_library.py (load/pick only; save lives in generation/).
 
-Phase 1: the legacy PNG loader (lips.json + per-frame PNGs + masks). Phase 3 adds the
-mmap'd lips.pack loader behind the same interface. The monotone aperture re-rank and
-the cross-node fallback counter are pipeline invariants (docs/PIPELINE_INVARIANTS.md).
+Two loaders behind one interface (masks are returned as raw uint8; the compositor
+normalizes to float after picking):
+  - lips.pack + lips.pack.idx.json — mmap'd raw blob, zero decode at boot, page cache
+    shared across all workers (preferred; built by render/pack_library.py, which also
+    applies the monotone aperture re-rank at pack time).
+  - legacy PNG library (lips.json + per-frame PNGs + masks) — dev; re-rank at load.
+
+The monotone re-rank and the cross-node fallback counter are pipeline invariants
+(docs/PIPELINE_INVARIANTS.md).
 """
 from __future__ import annotations
 
 import json
+import mmap
 from collections import defaultdict
 from pathlib import Path
 
@@ -21,8 +28,26 @@ FALLBACKS = 0   # nonzero after a render = library missing/stale for visited nod
                 # (the v28 pale-lips bug class) — exported per render.
 
 
+def _load_pack(d: Path) -> tuple[dict, dict[Key, LipFrame]]:
+    idx = json.loads((d / "lips.pack.idx.json").read_text())
+    f = open(d / "lips.pack", "rb")  # noqa: SIM115 — lives as long as the process
+    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    buf = np.frombuffer(mm, dtype=np.uint8)
+    frames: dict[Key, LipFrame] = {}
+    for e in idx["entries"]:
+        h, w, off = e["h"], e["w"], e["off"]
+        img = buf[off:off + h * w * 3].reshape(h, w, 3)
+        mask = buf[off + h * w * 3:off + h * w * 4].reshape(h, w)
+        frames[(int(e["node"]), e["viseme"], float(e["openness"]))] = (img, mask, e)
+    manifest = {k: idx.get(k) for k in ("avatar", "nodes", "size")}
+    return manifest, frames
+
+
 def load_library(lips_dir: str) -> tuple[dict, dict[Key, LipFrame]]:
     d = Path(lips_dir)
+    if (d / "lips.pack").exists() and (d / "lips.pack.idx.json").exists():
+        return _load_pack(d)   # already re-ranked at pack time
+
     manifest = json.loads((d / "lips.json").read_text())
     frames: dict[Key, LipFrame] = {}
     for e in manifest["frames"]:
@@ -31,9 +56,7 @@ def load_library(lips_dir: str) -> tuple[dict, dict[Key, LipFrame]]:
             raise RuntimeError(f"unreadable lip frame {e['file']}")
         mask = None
         if e.get("mask"):
-            m = cv2.imread(str(d / e["mask"]), cv2.IMREAD_GRAYSCALE)
-            if m is not None:
-                mask = m.astype(np.float32) / 255.0
+            mask = cv2.imread(str(d / e["mask"]), cv2.IMREAD_GRAYSCALE)
         frames[(int(e.get("node", 0)), e["viseme"], float(e["openness"]))] = (img, mask, e)
 
     # Monotone re-rank: within each (node, viseme) ladder, reassign openness by the

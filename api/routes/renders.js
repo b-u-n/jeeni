@@ -8,7 +8,10 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawn } from 'child_process';
 import config from '../utils/config.js';
+import { gcsEnabled } from '../utils/gcs.js';
+import { renderKey, lookup, store } from '../services/cache.js';
 import { getAvatar } from '../services/libraries.js';
 import { buildSchedules, visemesToSegments, sampleFrames, CHIN_SEG_S } from '../services/schedule.js';
 import { buildPath } from '../services/planner.js';
@@ -29,17 +32,28 @@ function contentSeed(body) {
 
 async function materializeAudio(audio, id) {
   const p = path.join(TMP, `${id}.wav`);
+  let buf;
   if (audio?.b64) {
-    await fs.promises.writeFile(p, Buffer.from(audio.b64, 'base64'));
-    return p;
-  }
-  if (audio?.url) {
+    buf = Buffer.from(audio.b64, 'base64');
+  } else if (audio?.url) {
     const r = await fetch(audio.url);
     if (!r.ok) throw new Error(`audio fetch failed: ${r.status}`);
-    await fs.promises.writeFile(p, Buffer.from(await r.arrayBuffer()));
-    return p;
+    buf = Buffer.from(await r.arrayBuffer());
+  } else {
+    throw new Error('audio.b64 or audio.url required');
   }
-  throw new Error('audio.b64 or audio.url required');
+  await fs.promises.writeFile(p, buf);
+  return { path: p, sha: crypto.createHash('sha256').update(buf).digest('hex') };
+}
+
+/** Remux a fragmented capture to a seekable faststart MP4 (stream-copy, ~ms). */
+function remuxFaststart(src, dst) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-i', src,
+      '-c', 'copy', '-movflags', '+faststart', dst]);
+    p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`remux exit ${code}`))));
+    p.on('error', reject);
+  });
 }
 
 /** Validate + plan: everything up to the worker job, shared by all modes. */
@@ -52,7 +66,7 @@ export async function prepareJob(body, id) {
   const durationS = Number(body.durationS);
   if (!(durationS > 0)) throw Object.assign(new Error('durationS required'), { status: 400 });
 
-  const audioPath = await materializeAudio(body.audio, id);
+  const { path: audioPath, sha: audioSha } = await materializeAudio(body.audio, id);
 
   let schedule;
   let chinSchedule;
@@ -77,6 +91,8 @@ export async function prepareJob(body, id) {
     endNode,
     durationS,
     audioPath,
+    cacheKey: renderKey(body, audioSha, seed),
+    cacheable: body.cache !== false,
     job: {
       id,
       clips: files,
@@ -112,6 +128,24 @@ router.post('/', async (req, res) => {
     fs.promises.unlink(prep.audioPath).catch(() => {});
   };
 
+  // Cache hit → redirect to the CDN object; no worker touched.
+  if (prep.cacheable && gcsEnabled() && (mode === 'full' || mode === 'stream')) {
+    const url = await lookup(prep.cacheKey);
+    if (url) {
+      cleanup();
+      setMetaHeaders(res, prep);
+      res.header('X-Djeeni-Cache', 'hit');
+      return res.status(302).header('Location', url).send('');
+    }
+  }
+  res.header('X-Djeeni-Cache', 'miss');
+
+  // api-role pods have no workers: they serve plan mode + cache hits only.
+  if (config.role === 'api') {
+    cleanup();
+    return res.status(503).json({ error: 'render tier unavailable on this pod (role=api)' });
+  }
+
   if (mode === 'full') {
     try {
       prep.job.outPath = path.join(TMP, `${id}.mp4`);
@@ -119,7 +153,11 @@ router.post('/', async (req, res) => {
       setMetaHeaders(res, prep, stats.node_fallbacks ?? 0);
       res.header('Content-Type', 'video/mp4');
       res.send(await fs.promises.readFile(prep.job.outPath));
-      fs.promises.unlink(prep.job.outPath).catch(() => {});
+      if (prep.cacheable && gcsEnabled()) {
+        store(prep.job.outPath, prep.cacheKey); // fire-and-forget; TMP cleaner reaps
+      } else {
+        fs.promises.unlink(prep.job.outPath).catch(() => {});
+      }
     } catch (e) {
       console.error('[renders] full failed:', e);
       if (!res.completed) res.status(500).json({ error: e.message });
@@ -139,9 +177,14 @@ router.post('/', async (req, res) => {
   res.header('Content-Type', 'video/mp4');
   res.header('Cache-Control', 'no-store');
 
+  // Tee the fragments so the first streamer also populates the render cache.
+  const teePath = prep.cacheable && gcsEnabled() ? path.join(TMP, `${id}.frag.mp4`) : null;
+  const tee = teePath ? fs.createWriteStream(teePath) : null;
+
   let stallTimer = null;
   const handle = runJob(prep.job, (buf) => {
     if (res.completed) return false; // client gone — pause; abort below kills the job
+    tee?.write(buf);
     const ok = res.write(buf);
     if (!ok) {
       // Backpressure: worker stdout stays paused until the socket drains. A client
@@ -167,8 +210,20 @@ router.post('/', async (req, res) => {
     console.info(`[renders] stream done: ${stats.frames} frames, `
       + `${stats.node_fallbacks} fallbacks, ${stats.composite_s}s`);
     res.end();
+    if (tee) {
+      tee.end();
+      const finalPath = path.join(TMP, `${id}.mp4`);
+      remuxFaststart(teePath, finalPath)
+        .then(() => store(finalPath, prep.cacheKey))
+        .catch((e) => console.error('[renders] cache remux failed:', e.message))
+        .finally(() => fs.promises.unlink(teePath).catch(() => {}));
+    }
   } catch (e) {
     console.error('[renders] stream failed:', e.message);
+    if (tee) {
+      tee.destroy();
+      fs.promises.unlink(teePath).catch(() => {});
+    }
     if (!res.completed) {
       try { res.close(); } catch { /* socket already gone */ }
     }
@@ -177,5 +232,18 @@ router.post('/', async (req, res) => {
     cleanup();
   }
 });
+
+// Reap stale temp renders (cached uploads keep their file briefly).
+setInterval(() => {
+  fs.promises.readdir(TMP).then((names) => {
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    for (const n of names) {
+      const p = path.join(TMP, n);
+      fs.promises.stat(p).then((st) => {
+        if (st.mtimeMs < cutoff) fs.promises.unlink(p).catch(() => {});
+      }).catch(() => {});
+    }
+  }).catch(() => {});
+}, 10 * 60 * 1000).unref();
 
 export default router;

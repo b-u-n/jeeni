@@ -13,6 +13,7 @@
 import fs from 'fs';
 import path from 'path';
 import config from '../utils/config.js';
+import { gcsEnabled, readObject, downloadTo } from '../utils/gcs.js';
 
 /** name -> {name, backingDir, lipsDir, manifest, angles, homeNode, clipSecs, dLevels, index} */
 const registry = new Map();
@@ -67,9 +68,50 @@ function resolveDirs(name) {
   };
 }
 
+/**
+ * Sync one avatar's library from GCS into the local data dir (checksum-gated by
+ * size — generation/publish.py writes sizes into manifest.json). No-op when GCS
+ * is unconfigured or the avatar isn't in the bucket index.
+ */
+async function syncAvatar(name) {
+  if (!gcsEnabled()) return false;
+  const idxBuf = await readObject('avatars/index.json');
+  if (!idxBuf) return false;
+  const entry = JSON.parse(idxBuf.toString('utf8')).avatars?.find((a) => a.name === name);
+  if (!entry) return false;
+  const version = entry.currentVersion;
+  const prefix = `avatars/${name}/${version}`;
+  const manBuf = await readObject(`${prefix}/manifest.json`);
+  if (!manBuf) return false;
+  const man = JSON.parse(manBuf.toString('utf8'));
+  const base = path.join(config.dataDir, 'avatars', name, version);
+  let downloaded = 0;
+  for (const [rel, size] of Object.entries(man.files || {})) {
+    const dest = path.join(base, rel);
+    try {
+      if (fs.statSync(dest).size === size) continue; // already current
+    } catch { /* absent */ }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const ok = await downloadTo(`${prefix}/${rel}`, dest);
+    if (!ok) throw new Error(`download failed: ${prefix}/${rel}`);
+    downloaded += 1;
+  }
+  fs.writeFileSync(path.join(base, 'manifest.json'), manBuf);
+  console.info(`[libraries] synced '${name}' ${version} (${downloaded} objects fetched)`);
+  return true;
+}
+
 export async function bootLibraries() {
   for (const name of config.avatars) {
-    const dirs = resolveDirs(name);
+    let dirs = resolveDirs(name);
+    if (!dirs || !fs.existsSync(path.join(dirs.backingDir, 'clips.json'))) {
+      // Not local — try the bucket.
+      const synced = await syncAvatar(name).catch((e) => {
+        console.error(`[libraries] GCS sync failed for '${name}':`, e.message);
+        return false;
+      });
+      dirs = synced ? resolveDirs(name) : null;
+    }
     if (!dirs || !fs.existsSync(path.join(dirs.backingDir, 'clips.json'))) {
       console.error(`[libraries] avatar '${name}' not found locally (backing clips.json missing) — skipping`);
       continue;
