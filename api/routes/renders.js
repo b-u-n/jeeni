@@ -16,6 +16,7 @@ import { getAvatar } from '../services/libraries.js';
 import { buildSchedules, visemesToSegments, sampleFrames, CHIN_SEG_S } from '../services/schedule.js';
 import { buildPath } from '../services/planner.js';
 import { posesFor, nodeTrack } from '../services/poseBins.js';
+import { pickEntry, restSpreads, lipAffine } from '../services/warp.js';
 import { runJob } from '../services/renderPool.js';
 
 const router = new HyperExpress.Router();
@@ -56,8 +57,10 @@ function remuxFaststart(src, dst) {
   });
 }
 
-/** Validate + plan: everything up to the worker job, shared by all modes. */
-export async function prepareJob(body, id) {
+/** Validate + plan: everything up to the worker job, shared by all modes.
+ * needAudio=false (mode=plan) skips audio materialization — the client already
+ * holds the audio; the server never needs the bytes. */
+export async function prepareJob(body, id, { needAudio = true } = {}) {
   const avatar = getAvatar(body.avatar || 'businesswoman55');
   if (!avatar) throw Object.assign(new Error('unknown avatar'), { status: 400 });
   if (!body.phonemes && !body.visemes) {
@@ -66,7 +69,9 @@ export async function prepareJob(body, id) {
   const durationS = Number(body.durationS);
   if (!(durationS > 0)) throw Object.assign(new Error('durationS required'), { status: 400 });
 
-  const { path: audioPath, sha: audioSha } = await materializeAudio(body.audio, id);
+  const { path: audioPath, sha: audioSha } = needAudio
+    ? await materializeAudio(body.audio, id)
+    : { path: null, sha: 'none' };
 
   let schedule;
   let chinSchedule;
@@ -88,6 +93,12 @@ export async function prepareJob(body, id) {
   const track = nodeTrack(nodes.length ? nodes : [[0, 0, 0]], poses, nFrames, nBacking);
 
   return {
+    avatar,
+    clips,
+    nFrames,
+    nBacking,
+    track,
+    schedules: { schedule, chinSchedule },
     endNode,
     durationS,
     audioPath,
@@ -107,6 +118,80 @@ export async function prepareJob(body, id) {
   };
 }
 
+/** Assemble the mode=plan response: per-frame backing index + atlas tile + affine. */
+function buildPlan(prep) {
+  const { avatar, clips, nFrames, nBacking, track, schedules } = prep;
+  if (!avatar.lipIndex || !avatar.atlases || !avatar.tracks) {
+    throw Object.assign(
+      new Error('plan mode unavailable: avatar is missing pack index / atlases / tracks'),
+      { status: 501 });
+  }
+  // Per-clip cumulative frame offsets + track lookup.
+  const nPer = Number(avatar.manifest.nframes ?? 75);
+  const clipTracks = clips.map((c) => {
+    const t = avatar.tracks[c.file];
+    if (!t) {
+      throw Object.assign(new Error(`no tracks for clip ${c.file}`), { status: 422 });
+    }
+    return t;
+  });
+  const atlasIndex = new Map(avatar.atlases.groups.map((g, gi) => [`${g.node}:${g.viseme}`, gi]));
+  const spreads = restSpreads(avatar.lipIndex);
+  const pingpong = (i, n) => {
+    if (n <= 1) return 0;
+    const per = 2 * n - 2;
+    const k = i % per;
+    return k < n ? k : per - k;
+  };
+
+  const assetBase = config.cdnBase
+    ? `${config.cdnBase.replace(/\/+$/, '')}/avatars/${avatar.name}`
+    : `/v1/avatars/${avatar.name}/assets`;
+
+  let fallbacks = 0;
+  const usedGroups = new Set();
+  const frames = [];
+  for (let j = 0; j < nFrames; j += 1) {
+    const i = pingpong(j, nBacking);
+    const ci = Math.min(Math.floor(i / nPer), clips.length - 1);
+    const fi = Math.min(i - ci * nPer, nPer - 1);
+    const t = clipTracks[ci];
+    const box = t.boxes[Math.min(fi, t.boxes.length - 1)];
+    const center = t.centers[Math.min(fi, t.centers.length - 1)];
+    const roll = t.rolls[Math.min(fi, t.rolls.length - 1)];
+
+    const lip = schedules.schedule[j];
+    const { entry, fellBack } = pickEntry(avatar.lipIndex, prep.track[j], lip.viseme, lip.openness);
+    if (fellBack) fallbacks += 1;
+    const gkey = `${entry.node}:${entry.viseme}`;
+    const gi = atlasIndex.get(gkey);
+    const tile = avatar.lipIndex.get(gkey).indexOf(entry);
+    usedGroups.add(gi);
+    frames.push({
+      b: [ci, fi],
+      g: gi,
+      t: tile,
+      m: lipAffine(entry, box, center, roll, spreads.get(entry.node)),
+    });
+  }
+
+  return {
+    fallbacks,
+    body: {
+      fps: 25,
+      size: [256, 256],
+      durationS: prep.durationS,
+      endNode: prep.endNode,
+      planQuality: 'affine', // chin warp + lighting weld not reproduced client-side (yet)
+      backing: clips.map((c) => ({ url: `${assetBase}/backing/${c.file}`, frames: nPer })),
+      atlases: avatar.atlases.groups.map((g, gi) => (usedGroups.has(gi) ? {
+        url: `${assetBase}/atlas/${g.file}`, tileW: g.tileW, tileH: g.tileH, cols: g.cols,
+      } : null)),
+      frames,
+    },
+  };
+}
+
 function setMetaHeaders(res, prep, fallbacks = null) {
   res.header('X-Djeeni-End-Node', String(prep.endNode));
   res.header('X-Djeeni-Duration-Ms', String(Math.round(prep.durationS * 1000)));
@@ -119,14 +204,26 @@ router.post('/', async (req, res) => {
   const id = crypto.randomUUID();
   let prep;
   try {
-    prep = await prepareJob(body, id);
+    prep = await prepareJob(body, id, { needAudio: mode !== 'plan' });
   } catch (e) {
     return res.status(e.status || 500).json({ error: e.message });
   }
 
   const cleanup = () => {
-    fs.promises.unlink(prep.audioPath).catch(() => {});
+    if (prep.audioPath) fs.promises.unlink(prep.audioPath).catch(() => {});
   };
+
+  // --- mode=plan: JSON plan + CDN asset refs; the BROWSER composites. Near-zero
+  // server work — this is the delivery mode that carries the scale target. ---
+  if (mode === 'plan') {
+    try {
+      const plan = buildPlan(prep);
+      setMetaHeaders(res, prep, plan.fallbacks);
+      return res.json(plan.body);
+    } catch (e) {
+      return res.status(e.status || 500).json({ error: e.message });
+    }
+  }
 
   // Cache hit → redirect to the CDN object; no worker touched.
   if (prep.cacheable && gcsEnabled() && (mode === 'full' || mode === 'stream')) {

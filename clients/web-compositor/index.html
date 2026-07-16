@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>djeeni web compositor (reference client)</title>
+<style>
+  body { font: 14px system-ui; background: #111; color: #ddd; margin: 2rem; }
+  canvas, video { border: 1px solid #444; image-rendering: pixelated; width: 512px; height: 512px; }
+  #row { display: flex; gap: 1rem; }
+  button { padding: .5rem 1rem; }
+</style>
+
+<h1>djeeni — plan-mode compositor</h1>
+<p>Left: browser-composited (mode=plan, WebCodecs + canvas). Right: server stream (MSE) for comparison.</p>
+<div id="row">
+  <div><canvas id="cv" width="256" height="256"></canvas><div>plan mode (client)</div></div>
+  <div><video id="vid" muted></video><div>server stream (MSE)</div></div>
+</div>
+<p><button id="go">load fixture &amp; play</button> <span id="status"></span></p>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const status = (s) => { $('status').textContent = s; };
+const BASE = ''; // same origin
+
+async function fixture() {
+  const doc = await (await fetch('/fixture/sample.phones.json')).json();
+  const wav = await (await fetch('/fixture/sample.wav')).arrayBuffer();
+  return { doc, wav };
+}
+
+/** Decode a whole backing mp4 into VideoFrames via WebCodecs + MP4Box-free demux:
+ * for the short 3s/75-frame library clips we lean on the simplest robust path —
+ * <video> + seek + drawImage is NOT frame-exact, so we decode with VideoDecoder,
+ * demuxing via the browser-native MSE-less trick: fetch + MP4 parsing is overkill
+ * here, so the reference client uses ImageDecoder-unavailable fallback:
+ * requestVideoFrameCallback capture at 4x speed into bitmaps (±1 frame tier-2
+ * accuracy). Production clients should demux with mp4box.js and feed VideoDecoder
+ * (tier-1, frame-exact) — see docs/ARCHITECTURE.md phase 4 notes. */
+async function decodeClipFrames(url, nFrames) {
+  const v = document.createElement('video');
+  v.muted = true; v.preload = 'auto';
+  v.src = url;
+  await new Promise((ok, bad) => { v.onloadeddata = ok; v.onerror = bad; });
+  const frames = new Array(nFrames);
+  const off = new OffscreenCanvas(v.videoWidth, v.videoHeight);
+  const ctx = off.getContext('2d');
+  for (let i = 0; i < nFrames; i += 1) {
+    v.currentTime = (i + 0.5) / 25;
+    await new Promise((ok) => { v.onseeked = ok; });
+    ctx.drawImage(v, 0, 0);
+    frames[i] = await createImageBitmap(off);
+  }
+  return frames;
+}
+
+$('go').onclick = async () => {
+  status('fetching fixture + plan…');
+  const { doc, wav } = await fixture();
+  const body = JSON.stringify({
+    avatar: 'businesswoman55',
+    phonemes: doc.phonemes, durationS: doc.durationS, seed: 7,
+  });
+  const plan = await (await fetch(`${BASE}/v1/renders?mode=plan`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+  })).json();
+  if (plan.error) { status(`plan error: ${plan.error}`); return; }
+
+  status(`decoding ${plan.backing.length} backing clips + ${plan.atlases.filter(Boolean).length} atlases…`);
+  const clipFrames = await Promise.all(plan.backing.map((b) => decodeClipFrames(b.url, b.frames)));
+  const atlases = await Promise.all(plan.atlases.map(async (a) => {
+    if (!a) return null;
+    return { ...a, img: await createImageBitmap(await (await fetch(a.url)).blob()) };
+  }));
+
+  // Audio-clock-master playback: frameIndex derives from the AudioContext clock
+  // every tick — idempotent draws, no cumulative drift.
+  const actx = new AudioContext();
+  const abuf = await actx.decodeAudioData(wav.slice(0));
+  const src = actx.createBufferSource();
+  src.buffer = abuf; src.connect(actx.destination);
+  const ctx = $('cv').getContext('2d');
+  const t0 = actx.currentTime + 0.15;
+  src.start(t0);
+  status('playing (client composite)');
+
+  function tick() {
+    const el = actx.currentTime - t0 - (actx.outputLatency || 0);
+    const j = Math.floor(el * plan.fps);
+    if (j >= plan.frames.length) { status('done'); return; }
+    if (j >= 0) {
+      const fr = plan.frames[j];
+      const [ci, fi] = fr.b;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(clipFrames[ci][fi], 0, 0);
+      const at = atlases[fr.g];
+      const col = fr.t % at.cols;
+      const row = Math.floor(fr.t / at.cols);
+      const [a, b, c, d, e, f] = fr.m;
+      ctx.setTransform(a, b, c, d, e, f);
+      ctx.drawImage(at.img, col * at.tileW, row * at.tileH, at.tileW, at.tileH,
+        0, 0, at.tileW, at.tileH);
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  // Right pane: the server stream via MSE for visual comparison.
+  const ms = new (window.ManagedMediaSource || window.MediaSource)();
+  $('vid').src = URL.createObjectURL(ms);
+  ms.addEventListener('sourceopen', async () => {
+    const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+    const wavB64 = btoa(String.fromCharCode(...new Uint8Array(wav)));
+    const r = await fetch(`${BASE}/v1/renders?mode=stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatar: 'businesswoman55', audio: { b64: wavB64 },
+        phonemes: doc.phonemes, durationS: doc.durationS, seed: 7, cache: false }),
+    });
+    const reader = r.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      await new Promise((ok) => { sb.addEventListener('updateend', ok, { once: true }); sb.appendBuffer(value); });
+    }
+    ms.endOfStream();
+    $('vid').play();
+  }, { once: true });
+};
+</script>

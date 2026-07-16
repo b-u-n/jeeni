@@ -127,7 +127,32 @@ export async function bootLibraries() {
     } catch {
       console.error(`[libraries] '${name}': lips.json unreadable — node track will be single-bin`);
     }
-    registry.set(name, { name, ...dirs, ...backing, lipNodes });
+
+    // Plan-mode assets (all optional — mode=plan 501s without them):
+    // lip entry METADATA (from the pack index, already monotone re-ranked),
+    // atlas manifest, and the merged per-clip tracks (boxes/centers/rolls).
+    let lipIndex = null;
+    let atlases = null;
+    let tracks = null;
+    try {
+      const idx = JSON.parse(fs.readFileSync(path.join(dirs.lipsDir, 'lips.pack.idx.json'), 'utf8'));
+      lipIndex = new Map();
+      if (!lipNodes.length) lipNodes = idx.nodes || [];
+      for (const e of idx.entries) {
+        const key = `${e.node}:${e.viseme}`;
+        if (!lipIndex.has(key)) lipIndex.set(key, []);
+        lipIndex.get(key).push(e);
+      }
+      for (const lst of lipIndex.values()) lst.sort((a, b) => a.openness - b.openness);
+    } catch { /* pack not built */ }
+    try {
+      atlases = JSON.parse(fs.readFileSync(path.join(dirs.lipsDir, 'atlas', 'atlases.json'), 'utf8'));
+    } catch { /* atlases not built */ }
+    try {
+      tracks = JSON.parse(fs.readFileSync(path.join(dirs.lipsDir, 'tracks.json'), 'utf8'));
+    } catch { /* tracks not merged */ }
+
+    registry.set(name, { name, ...dirs, ...backing, lipNodes, lipIndex, atlases, tracks });
     console.info(`[libraries] loaded '${name}': ${backing.manifest.clips.length} clips, `
       + `${backing.angles.length} nodes, d-levels [${backing.dLevels.join(',')}]`);
   }
