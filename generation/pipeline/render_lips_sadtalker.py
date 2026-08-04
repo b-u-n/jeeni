@@ -27,7 +27,7 @@ import numpy as np
 
 from . import mb  # noqa: F401  (path bridge)
 from .avatar_src import home_still_and_box
-from .lip_library import save_library
+from .lip_library import gen_avatar, save_library
 from .mouth_track import landmarks_for_frame, mouth_stats
 from .paths import WORK
 from .phoneme_timeline import SR, synthesize_with_timeline, write_wav
@@ -576,12 +576,14 @@ def missing_nodes(avatar: str = "businesswoman55") -> list[int]:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    avatar = gen_avatar()
+    logger.info("avatar: %s", avatar)
     if len(sys.argv) > 1:   # explicit node list, e.g. `... render_lips_sadtalker 0,8,11`
         todo = sorted({int(x) for x in sys.argv[1].split(",")})
     else:
-        todo = missing_nodes()
+        todo = missing_nodes(avatar)
     if not todo:
         logger.info("library complete — nothing to render")
     else:
         logger.info("rendering nodes: %s", todo)
-        render_library(nodes=todo)
+        render_library(avatar, nodes=todo)

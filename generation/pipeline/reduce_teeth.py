@@ -16,7 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .lip_library import lib_dir
+from .lip_library import gen_avatar, lib_dir
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("teeth")
@@ -30,9 +30,20 @@ FEATHER = 3          # px, edit-boundary feather
 # Interior base color: sampled from WAV2LIP's own rendition of this avatar's mouth
 # (36 open frames of demo_wav2lip.mp4, darker-half median inside the inner-lip
 # polygon). Offline reference only — wav2lip is not in the workflow. STATIC by spec.
-WAV2LIP_INTERIOR = np.array([0.0, 18.0, 94.5], np.float32)  # BGR
-LOW_TEETH_V = 80     # bottom teeth sweep: more permissive than the upper classifier —
-                     # shadowed lower teeth slipped under V>100 and survived
+WAV2LIP_INTERIOR = np.array(
+    [float(x) for x in os.environ.get("TEETH_INTERIOR_BGR", "0,18,94.5").split(",")],
+    np.float32)      # BGR cavity fill — PER-AVATAR (bw55 default 0,18,94.5). Re-sample
+                     # for a new face: darker-half median inside the inner-lip polygon of
+                     # open frames. Wrong color reads as a dark HOLE on a lighter mouth.
+TEETH_HI_V = float(os.environ.get("TEETH_HI_V", "100"))
+                     # upper-teeth brightness classifier (HSV V>). PER-AVATAR: bw55's teeth
+                     # are warm/bright (S~130, no saturation test). A dimmer/brighter avatar
+                     # needs a different cut, else teeth mis-classify -> uneven removal.
+LOW_TEETH_V = float(os.environ.get("TEETH_LOW_V", "80"))
+                     # bottom teeth sweep: more permissive than the upper classifier —
+                     # shadowed lower teeth slipped under V>100 and survived. Env override
+                     # (TEETH_LOW_V): RAISE to strip fewer lower teeth (per-avatar tuning;
+                     # bw55 default 80). Too-low over-strips → dark cavity "hole".
 
 _BACKING_CACHE: dict[tuple, np.ndarray] = {}
 BACKING_IMG = Path(__file__).resolve().parent.parent / "assets" / "mouth_inside.jpg"
@@ -128,7 +139,7 @@ def _teeth_pixels(img: np.ndarray, interior: np.ndarray) -> np.ndarray:
     inside = interior > 0
     if not inside.any():
         return np.zeros(interior.shape, np.uint8)
-    teeth = (inside & (v > 100)).astype(np.uint8)
+    teeth = (inside & (v > TEETH_HI_V)).astype(np.uint8)
     return cv2.morphologyEx(teeth, cv2.MORPH_OPEN,
                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
 
@@ -229,4 +240,4 @@ def run(avatar: str = "businesswoman55") -> None:
 
 
 if __name__ == "__main__":
-    run()
+    run(gen_avatar())

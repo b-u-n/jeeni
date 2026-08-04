@@ -18,7 +18,7 @@ import logging
 import cv2
 import numpy as np
 
-from .lip_library import lib_dir
+from .lip_library import gen_avatar, lib_dir
 from .render_lips_sadtalker import _lips_only_mask
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -115,4 +115,4 @@ def densify(avatar: str = "businesswoman55") -> None:
 
 
 if __name__ == "__main__":
-    densify()
+    densify(gen_avatar())

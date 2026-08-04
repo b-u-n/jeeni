@@ -11,6 +11,7 @@ resting mouth and is ALWAYS pasted, keeping texture uniform across sil↔speech.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import cv2
@@ -19,6 +20,15 @@ import numpy as np
 from .paths import LIPS_ROOT
 
 Key = tuple[int, str, float]  # (node, viseme, openness)
+
+
+def gen_avatar() -> str:
+    """Avatar for the offline build; DJEENI_GEN_AVATAR overrides the default.
+
+    The build scripts (render/densify/reduce/normalize) historically hard-defaulted
+    to businesswoman55 with no CLI arg; this lets a whole run target another avatar
+    without editing string literals. Default preserves prior behavior."""
+    return os.environ.get("DJEENI_GEN_AVATAR", "businesswoman55")
 
 
 def lib_dir(avatar: str) -> Path:

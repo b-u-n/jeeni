@@ -20,7 +20,7 @@ import logging
 import cv2
 import numpy as np
 
-from .lip_library import lib_dir
+from .lip_library import gen_avatar, lib_dir
 from .reduce_teeth import _interior_and_lips
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -118,4 +118,4 @@ def run(avatar: str = "businesswoman55") -> None:
 
 
 if __name__ == "__main__":
-    run()
+    run(gen_avatar())
