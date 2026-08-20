@@ -7,3 +7,8 @@ test/fixtures/*.wav
 out/
 test/_scale_check_sheet.png
 test/_ab_*.png
+
+# Stray source stills at the repo root — the canonical copies live in
+# generation/assets/<avatar>_source.png (see generation/pipeline/avatar_src.py).
+/businesswoman*.png
+/bw62_teefies.png
