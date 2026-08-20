@@ -5,3 +5,5 @@ __pycache__/
 .venv/
 test/fixtures/*.wav
 out/
+test/_scale_check_sheet.png
+test/_ab_*.png
