@@ -6,14 +6,23 @@ adjacent ladder pair, generate real in-between frames by symmetric optical-flow
 morphing — pixels MOVE along the flow instead of double-exposing, so each generated
 frame carries the endpoint frames' teeth amount, not a ghost overlay.
 
-3 in-betweens per adjacent pair: 12 levels → 45 per (node, viseme); ~7.5k frames
-total. Masks are recomputed per generated frame (lips-only); anchors/aperture are
-interpolated. Idempotent: skips if the manifest is already densified.
+N_BETWEEN in-betweens per adjacent pair. At the default 3 a 20-level ladder becomes 77
+per (node, viseme) = ~12.9k frames; at 24 it becomes 476 = ~80k frames. Masks are
+recomputed per generated frame (lips-only); anchors/aperture are interpolated.
+Idempotent per group, and the manifest is checkpointed per group so an interrupted run
+resumes instead of losing hours.
+
+NOTE this only interpolates BETWEEN the rungs the harvest produced — it cannot add
+shapes. If adjacent rungs are the same shape (the pre-2026-08-16 single-window harvest
+left ~88-94% of rungs duplicated by aperture), every frame morphed between them is that
+same shape too. Raising N_BETWEEN is only worth it on a ladder with distinct endpoints.
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 
 import cv2
 import numpy as np
@@ -24,7 +33,9 @@ from .render_lips_sadtalker import _lips_only_mask
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("densify")
 
-N_BETWEEN = 3  # generated frames per adjacent ladder pair
+# Generated frames per adjacent ladder pair. Env/CLI so a rebuild can be dialled without
+# editing code: rungs = N_LEVELS + (N_LEVELS - 1) * N_BETWEEN.
+N_BETWEEN = int(os.environ.get("LIPS_N_BETWEEN", "3"))
 
 
 def _flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -74,6 +85,7 @@ def densify(avatar: str = "businesswoman55") -> None:
             continue
         es.sort(key=lambda e: float(e.get("aperture", 0.0)),
                 reverse=(vis == "PP"))
+        made_group = 0
         for j in range(len(es) - 1):
             A, B = es[j], es[j + 1]
             if A["file"] == B["file"]:
@@ -95,6 +107,16 @@ def densify(avatar: str = "businesswoman55") -> None:
                                        + t * float(B.get("aperture", 0)), 2),
                      "roll": round((1 - t) * float(A.get("roll", 0))
                                    + t * float(B.get("roll", 0)), 2)}
+                # Teeth are INHERITED from the endpoints (the morph carries their
+                # pixels). Stamp it so the frozen teeth stage never runs on a generated
+                # frame — reduce_frame is NOT idempotent, each pass shifts the upper cut
+                # up again, so a second reduction would eat these frames' teeth.
+                if A.get("teeth_done") and B.get("teeth_done"):
+                    e["teeth_done"] = True
+                    e["teeth_norm"] = "inherited"
+                if A.get("spread") is not None and B.get("spread") is not None:
+                    e["spread"] = round((1 - t) * float(A["spread"])
+                                        + t * float(B["spread"]), 1)
                 if A.get("mouth") and B.get("mouth"):
                     e["mouth"] = [round((1 - t) * A["mouth"][0] + t * B["mouth"][0], 1),
                                   round((1 - t) * A["mouth"][1] + t * B["mouth"][1], 1)]
@@ -106,13 +128,23 @@ def densify(avatar: str = "businesswoman55") -> None:
                         e["mask"] = mfn
                 new_entries.append(e)
                 made += 1
-        logger.info("n%d %s densified", node, vis)
+                made_group += 1
+        # Checkpoint per GROUP: 168 groups, and at N_BETWEEN=24 a crash near the end
+        # would otherwise throw away hours of morphing. The per-group `generated` scan
+        # above makes a resumed run skip whatever already landed.
+        manifest["frames"] = entries + new_entries
+        mf.write_text(json.dumps(manifest, indent=1))
+        logger.info("n%d %s densified (+%d, %d total)", node, vis, made_group, made)
 
-    manifest["frames"] = manifest["frames"] + new_entries
+    manifest["frames"] = entries + new_entries
     manifest["densified"] = True
+    manifest["n_between"] = N_BETWEEN
     mf.write_text(json.dumps(manifest, indent=1))
-    logger.info("generated %d interstitial frames -> %s", made, mf)
+    logger.info("generated %d interstitial frames (N_BETWEEN=%d) -> %s",
+                made, N_BETWEEN, mf)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        N_BETWEEN = int(sys.argv[1])
     densify(gen_avatar())
