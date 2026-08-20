@@ -22,6 +22,8 @@ import sys
 import threading
 import traceback
 
+import cv2
+
 from . import backing_io
 from .compositor import composite
 from .lip_pack import load_library
@@ -43,6 +45,17 @@ def emit_json(obj: dict) -> None:
 
 
 def main() -> None:
+    # OpenCV thread count. MEASURED on this box (Ryzen AI 9 HX 370, 24 logical): the
+    # default 24 threads composites the fixture in 233 ms, setNumThreads(1) takes
+    # 386 ms — 1.66x SLOWER. The k=31 weld blurs are big enough to parallelize well,
+    # so do NOT pin this to 1; the received wisdom about parallel_for_ overhead on
+    # small ROIs does not hold here.
+    # Left open: N concurrent workers x a full pool each may oversubscribe, which is a
+    # throughput question this single-render number cannot answer. Knob, not a default,
+    # so test/load_test.js can settle it without a code change.
+    _cv_threads = os.environ.get("DJEENI_CV_THREADS")
+    if _cv_threads:
+        cv2.setNumThreads(int(_cv_threads))
     lips_dir = os.environ["DJEENI_LIPS_DIR"]
     manifest, lip_frames = load_library(lips_dir)
     emit_json({"ready": True, "libFrames": len(lip_frames),
@@ -55,9 +68,13 @@ def main() -> None:
         job = None
         try:
             job = json.loads(line)
-            frames = backing_io.read_frames(job["clips"])
+            scale = float(job.get("renderScale", 1.0))
+            frames, actual = backing_io.read_frames(job["clips"], scale)
             boxes = backing_io.boxes_for(job["clips"])
             centers, rolls = backing_io.tracks_for(job["clips"])
+            # Sidecars are in FULL-RES coordinates; bring them onto the same uniform
+            # factor the frames actually landed on (not the requested one).
+            boxes, centers = backing_io.scale_sidecars(boxes, centers, actual)
             stats = composite(
                 frames=frames,
                 audio_path=job["audioPath"],

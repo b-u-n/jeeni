@@ -1,3 +1,4 @@
+import { FRAME_REPEAT } from './schedule.js';
 /**
  * @fileoverview Per-frame head pose + lip-library pose-bin (node) selection.
  * Ports of mouth-video-fixes prototype/pose_track.py (poses_for lerp) and the
@@ -62,12 +63,25 @@ export function nodeTrack(nodes, poses, nFrames, nBacking) {
     return best;
   };
 
+  // Backing frames advance at BACKING_FPS while output runs at FPS, so the backing
+  // index steps once per FRAME_REPEAT output frames — each backing frame (and its
+  // head pose) is held while the lips update. Must match compositor._pingpong.
   let curNode = nearest(pingpong(0, nBacking));
   let candNode = 0;
   let candRun = 0;
   const out = [];
+  let prevI = -1;
   for (let j = 0; j < nFrames; j += 1) {
-    const i = pingpong(j, nBacking);
+    const i = pingpong(Math.floor(j / FRAME_REPEAT), nBacking);
+    // The hysteresis counts BACKING frames, not output frames. While a backing frame is
+    // held (FRAME_REPEAT output frames at 50fps) the head pose is literally unchanged,
+    // so running the confirm again would halve the documented 0.5deg/2-frame debounce
+    // and make pose-bin switching jumpier — the pale-lips / node-fallback bug class.
+    if (i === prevI) {
+      out.push(curNode);
+      continue;
+    }
+    prevI = i;
     const best = nearest(i);
     if (best === curNode) {
       candRun = 0;

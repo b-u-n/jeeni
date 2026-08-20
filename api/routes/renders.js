@@ -13,7 +13,7 @@ import config from '../utils/config.js';
 import { gcsEnabled } from '../utils/gcs.js';
 import { renderKey, lookup, store } from '../services/cache.js';
 import { getAvatar } from '../services/libraries.js';
-import { buildSchedules, visemesToSegments, sampleFrames, CHIN_SEG_S } from '../services/schedule.js';
+import { buildSchedules, visemesToSegments, sampleFrames, CHIN_SEG_S, FPS, FRAME_REPEAT } from '../services/schedule.js';
 import { buildPath } from '../services/planner.js';
 import { posesFor, nodeTrack } from '../services/poseBins.js';
 import { pickEntry, restSpreads, lipAffine } from '../services/warp.js';
@@ -22,6 +22,23 @@ import { runJob } from '../services/renderPool.js';
 const router = new HyperExpress.Router();
 const TMP = path.join(os.tmpdir(), 'djeeni');
 fs.mkdirSync(TMP, { recursive: true });
+
+/**
+ * Composite resolution as a fraction of native. 1.0 = the frozen v36 path, bit-exact.
+ * Below 1.0 the backing is downscaled BEFORE compositing, so every pixel stage gets
+ * cheaper (~1/s^2) — unlike `degrade`, which scales in ffmpeg after the composite has
+ * already been paid for at full size. Validated here because the worker has no field
+ * allowlist: renderPool forwards the job verbatim and a typo would pass silently.
+ */
+function renderScaleOf(body) {
+  if (body.renderScale === undefined || body.renderScale === null) return config.renderScale;
+  const s = Number(body.renderScale);
+  if (!Number.isFinite(s) || s < 0.25 || s > 1.0) {
+    throw Object.assign(
+      new Error('renderScale must be a number in [0.25, 1.0]'), { status: 400 });
+  }
+  return s;
+}
 
 function contentSeed(body) {
   // Deterministic default: same request content → same walk → cacheable render.
@@ -79,7 +96,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
   if (body.phonemes) {
     ({ schedule, chinSchedule, nFrames } = buildSchedules(body.phonemes, durationS));
   } else {
-    nFrames = Math.max(1, Math.ceil(durationS * 25));
+    nFrames = Math.max(1, Math.ceil(durationS * FPS));
     schedule = sampleFrames(visemesToSegments(body.visemes), nFrames);
     chinSchedule = sampleFrames(visemesToSegments(body.visemes, CHIN_SEG_S), nFrames);
   }
@@ -91,6 +108,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
   const nBacking = clips.length * Number(avatar.manifest.nframes ?? 75);
   const nodes = avatar.lipNodes || [];
   const track = nodeTrack(nodes.length ? nodes : [[0, 0, 0]], poses, nFrames, nBacking);
+  const renderScale = renderScaleOf(body);   // resolve ONCE — job and cache key must agree
 
   return {
     avatar,
@@ -102,7 +120,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
     endNode,
     durationS,
     audioPath,
-    cacheKey: renderKey(body, audioSha, seed),
+    cacheKey: renderKey(body, audioSha, seed, renderScale),
     cacheable: body.cache !== false,
     job: {
       id,
@@ -114,6 +132,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
       outPath: null, // set per mode
       mouthGain: Number(body.mouthGain ?? 1.0),
       degrade: Boolean(body.degrade),
+      renderScale,
     },
   };
 }
@@ -144,15 +163,26 @@ function buildPlan(prep) {
     return k < n ? k : per - k;
   };
 
+  // CDN objects live under the VERSIONED prefix publish.py writes
+  // (avatars/<name>/<version>/...) — an unversioned URL 404s against the bucket.
+  // The dev path is served from disk by /v1/avatars/:name/assets and has no version.
+  if (config.cdnBase && !avatar.version) {
+    throw Object.assign(
+      new Error('plan mode unavailable: CDN configured but avatar version is unknown '
+                + '(env-dir libraries have no version — publish the avatar or unset DJEENI_CDN_BASE_URL)'),
+      { status: 501 });
+  }
   const assetBase = config.cdnBase
-    ? `${config.cdnBase.replace(/\/+$/, '')}/avatars/${avatar.name}`
+    ? `${config.cdnBase.replace(/\/+$/, '')}/avatars/${avatar.name}/${avatar.version}`
     : `/v1/avatars/${avatar.name}/assets`;
 
   let fallbacks = 0;
   const usedGroups = new Set();
   const frames = [];
   for (let j = 0; j < nFrames; j += 1) {
-    const i = pingpong(j, nBacking);
+    // Same hold as the compositor: backing advances at BACKING_FPS while the plan's
+    // per-frame lip picks run at FPS.
+    const i = pingpong(Math.floor(j / FRAME_REPEAT), nBacking);
     const ci = Math.min(Math.floor(i / nPer), clips.length - 1);
     const fi = Math.min(i - ci * nPer, nPer - 1);
     const t = clipTracks[ci];
@@ -178,7 +208,7 @@ function buildPlan(prep) {
   return {
     fallbacks,
     body: {
-      fps: 25,
+      fps: FPS,
       size: [256, 256],
       durationS: prep.durationS,
       endNode: prep.endNode,

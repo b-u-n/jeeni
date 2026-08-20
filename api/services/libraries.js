@@ -52,8 +52,16 @@ function loadBackingManifest(backingDir) {
 }
 
 function resolveDirs(name) {
+  // version is carried out of here because mode=plan hands asset URLs to a client:
+  // publish.py uploads under avatars/<name>/<version>/..., so the plan must name the
+  // same prefix or every URL in it 404s against the CDN. null = env-dir dev mode,
+  // which has no version and is served from disk by /v1/avatars/:name/assets.
   if (process.env.DJEENI_BACKING_DIR && process.env.DJEENI_LIPS_DIR) {
-    return { backingDir: process.env.DJEENI_BACKING_DIR, lipsDir: process.env.DJEENI_LIPS_DIR };
+    return {
+      backingDir: process.env.DJEENI_BACKING_DIR,
+      lipsDir: process.env.DJEENI_LIPS_DIR,
+      version: null,
+    };
   }
   const base = path.join(config.dataDir, 'avatars', name);
   // pick highest version dir present
@@ -65,6 +73,7 @@ function resolveDirs(name) {
   return {
     backingDir: path.join(base, version, 'backing'),
     lipsDir: path.join(base, version, 'lips'),
+    version,
   };
 }
 

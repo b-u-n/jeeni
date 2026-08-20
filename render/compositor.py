@@ -21,7 +21,9 @@ import numpy as np
 from . import lip_pack
 from .lip_pack import pick
 
-FPS = 25
+BACKING_FPS = 25          # the backing clips' own rate — fixed by the library
+FPS = 50                  # output rate; lips/jaw update this often
+FRAME_REPEAT = FPS // BACKING_FPS   # backing frames held this many output frames
 SMOOTH = 0.0    # NO temporal blending — per spec the mouth runs raw at 25 fps.
 CHIN_K = 0.7    # chin drop as a fraction of the displayed lip frame's aperture
 WIDEN_X = 1.12
@@ -114,7 +116,10 @@ def composite(
 
     try:
         for j, lip in enumerate(schedule):
-            i = _pingpong(j, N)
+            # Backing advances at BACKING_FPS: each backing frame (head pose, blink,
+            # box, mouth track) is held for FRAME_REPEAT output frames while the lips
+            # and jaw update every frame. Must match poseBins.nodeTrack.
+            i = _pingpong(j // FRAME_REPEAT, N)
             bg = frames[i].copy()
             y1, y2, x1, x2 = boxes[i]
             H, W = y2 - y1, x2 - x1
@@ -225,7 +230,9 @@ def composite(
             weld = cv2.GaussianBlur(box, (k, k), 0) - cv2.GaussianBlur(pr, (k, k), 0)
             pr += weld * (1.0 - core)
             bg[y1:y2, x1:x2] = np.clip(m * pr + (1 - m) * box, 0, 255).astype(np.uint8)
-            ffmpeg.stdin.write(bg.tobytes())
+            # bg is C-contiguous (it starts as frames[i].copy()), so hand ffmpeg the
+            # buffer directly — tobytes() copied the whole frame on every write.
+            ffmpeg.stdin.write(bg.data)
         ffmpeg.stdin.close()
         if relay is not None:
             relay.join()

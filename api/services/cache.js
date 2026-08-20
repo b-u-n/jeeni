@@ -7,14 +7,21 @@
 import crypto from 'crypto';
 import { uploadRender, renderCacheUrl } from '../utils/gcs.js';
 
-export const PIPELINE_VERSION = 'v36-1';
+// v36-2: renderScale entered the key. The added array element already changes every
+// hash; the version bump makes the invalidation explicit and auditable. These MUST
+// ship together — a deploy carrying renderScale without the key change serves
+// wrong-resolution renders out of the cache.
+export const PIPELINE_VERSION = 'v36-2';
 
 /**
  * @param {object} body render request body
  * @param {string} audioSha hex sha256 of the raw audio bytes
  * @param {number} seed resolved seed
+ * @param {number} renderScale RESOLVED composite scale — must be the value actually
+ *   rendered with, not body.renderScale, or a request that inherits the server default
+ *   collides with one that was rendered under a different default.
  */
-export function renderKey(body, audioSha, seed) {
+export function renderKey(body, audioSha, seed, renderScale) {
   const h = crypto.createHash('sha256').update(JSON.stringify([
     PIPELINE_VERSION,
     body.avatar || 'businesswoman55',
@@ -25,6 +32,7 @@ export function renderKey(body, audioSha, seed) {
     body.startNode ?? null,
     body.mouthGain ?? 1.0,
     Boolean(body.degrade),
+    Number(renderScale),
   ])).digest('hex');
   return `renders/${h}.mp4`;
 }

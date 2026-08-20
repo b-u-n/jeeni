@@ -8,8 +8,19 @@
  */
 import { MISAKI_TO_VISEME, SKIP, VOWELS, CLOSURES, CRITICAL } from './visemeMap.js';
 
-export const FPS = 25;
-export const LEAD_S = 0.180;   // v31: sweep pick L10 + 0.08 measured vs wav2lip (residual 0)
+// Output frame rate. The BACKING clips are 25 fps and that is fixed by the library, so
+// at 50 the compositor holds each backing frame for FRAME_REPEAT output frames: the head
+// and blinks still move at 25 while the lips and jaw update at 50.
+export const BACKING_FPS = 25;
+export const FPS = 50;
+export const FRAME_REPEAT = FPS / BACKING_FPS;
+// How far AHEAD of the audio the mouth is sampled (t = (j+0.5)/fps + LEAD_S), so a
+// LARGER value moves the lips EARLIER. 0.180 was the v31 sweep pick (L10 + 0.08,
+// measured vs wav2lip, residual 0); 0.206 was +26 ms by ear, then pulled back 20 ms to
+// 0.186 because 0.206 ran fast, then +8 ms to 0.194 (net +14 ms over v31).
+// Must stay in step with meadowbee viseme_schedule.py and the mouth-video-fixes
+// prototype — test/schedule.test.js asserts this JS matches the Python bit-for-bit.
+export const LEAD_S = 0.194;
 export const MIN_SEG_S = 0.040; // v32: near-full visemes (user pick; 0.02 fallback stop)
 export const CHIN_SEG_S = 0.080; // v33: jaw warp runs on this calmer cull
 export const RAMP_S = 0.060;
@@ -17,10 +28,16 @@ export const RAMP_S = 0.060;
 export const CAP_FULL_S = 0.07;
 export const CAP_MID_S = 0.04;
 export const CONSONANT_CAP = 0.75;
-export const ATTACK_PREV = 0.15;
-export const RELEASE_PREV = 0.65;
+// Asymmetric EMA, per OUTPUT FRAME — so doubling the frame rate would halve both time
+// constants and make the mouth twitchier. sqrt() keeps the 25 fps feel exactly: applying
+// w=sqrt(w25) twice equals applying w25 once. Values shown are the 25 fps originals.
+export const ATTACK_PREV = Math.sqrt(0.15) ** (BACKING_FPS / FPS * 2);   // 25fps: 0.15
+export const RELEASE_PREV = Math.sqrt(0.65) ** (BACKING_FPS / FPS * 2);  // 25fps: 0.65
 export const OPEN_SCALE = 0.40;
-export const MAX_CONS_HOLD = 0.18;
+// A non-vowel past this decays to rest. Raised 0.18 -> 0.30 so LONGER sounds linger on
+// the lips instead of being cut back to rest mid-phone. This is a deliberate feel change,
+// independent of the frame-rate work above.
+export const MAX_CONS_HOLD = 0.30;
 
 /**
  * @typedef {{ph: string, start: number, end: number}} Phone

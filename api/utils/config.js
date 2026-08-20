@@ -42,6 +42,21 @@ export default {
   get streamStallTimeoutMs() { return num(process.env.STREAM_STALL_TIMEOUT_MS, 30000); },
   get python() { return process.env.DJEENI_PYTHON || 'python3'; },
 
+  /**
+   * Composite resolution as a fraction of the backing's NATIVE size, when the request
+   * doesn't specify one.
+   *
+   * Default is 1.0 because the shrink now lives in the library: businesswoman55's
+   * backing clips are 128x128 (the 256 original is archived as businesswoman55_256).
+   * These two mechanisms COMPOUND — 128 backing at renderScale 0.5 renders 64x64 —
+   * so with a pre-shrunk library this must stay 1.0. Set it below 1.0 only for a
+   * library still at its full native resolution.
+   *
+   * Per-request `renderScale` overrides this. mode=plan ignores it entirely — the
+   * client composites at native res from the full-size atlases.
+   */
+  get renderScale() { return num(process.env.DJEENI_RENDER_SCALE, 1.0); },
+
   get corsOrigins() {
     return (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
   },
