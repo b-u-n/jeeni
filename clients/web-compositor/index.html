@@ -9,7 +9,7 @@
 </style>
 
 <h1>djeeni — plan-mode compositor</h1>
-<p>Left: browser-composited (mode=plan, WebCodecs + canvas). Right: server stream (MSE) for comparison.</p>
+<p>Left: browser-composited (mode=plan, WebCodecs + canvas — frame-exact). Right: server stream (MSE) for comparison.</p>
 <div id="row">
   <div><canvas id="cv" width="256" height="256"></canvas><div>plan mode (client)</div></div>
   <div><video id="vid" muted></video><div>server stream (MSE)</div></div>
@@ -17,9 +17,17 @@
 <p><button id="go">load fixture &amp; play</button> <span id="status"></span></p>
 
 <script type="module">
+import { demux } from './mp4demux.js';
+
 const $ = (id) => document.getElementById(id);
 const status = (s) => { $('status').textContent = s; };
 const BASE = ''; // same origin
+
+// Plan mode needs WebCodecs. Without it the honest move is a server render
+// (mode=full), not a degraded client composite — a seek-based decode is off by up to
+// a frame, which lands the mouth on the wrong head pose.
+const CAN_PLAN = typeof window.VideoDecoder === 'function'
+  && typeof window.EncodedVideoChunk === 'function';
 
 async function fixture() {
   const doc = await (await fetch('/fixture/sample.phones.json')).json();
@@ -27,32 +35,63 @@ async function fixture() {
   return { doc, wav };
 }
 
-/** Decode a whole backing mp4 into VideoFrames via WebCodecs + MP4Box-free demux:
- * for the short 3s/75-frame library clips we lean on the simplest robust path —
- * <video> + seek + drawImage is NOT frame-exact, so we decode with VideoDecoder,
- * demuxing via the browser-native MSE-less trick: fetch + MP4 parsing is overkill
- * here, so the reference client uses ImageDecoder-unavailable fallback:
- * requestVideoFrameCallback capture at 4x speed into bitmaps (±1 frame tier-2
- * accuracy). Production clients should demux with mp4box.js and feed VideoDecoder
- * (tier-1, frame-exact) — see docs/ARCHITECTURE.md phase 4 notes. */
+/** Decode a whole backing mp4 into VideoFrames — frame-EXACT, via our own demuxer
+ * (mp4demux.js, gated by test/mp4demux.test.js against ffprobe) + WebCodecs.
+ *
+ * The previous implementation seeked a <video> element and captured with drawImage,
+ * which is only +/-1 frame accurate: at 25 fps a one-frame slip puts the mouth on the
+ * wrong head pose, which is exactly the artifact plan mode exists to avoid.
+ *
+ * Ordering matters here. These clips carry B-frames, so decode order is NOT
+ * presentation order (measured cts in decode order: 80000, 240000, 160000, 120000...)
+ * and VideoDecoder emits frames as it finishes them. Frames are therefore placed by
+ * TIMESTAMP, never by arrival index. */
 async function decodeClipFrames(url, nFrames) {
-  const v = document.createElement('video');
-  v.muted = true; v.preload = 'auto';
-  v.src = url;
-  await new Promise((ok, bad) => { v.onloadeddata = ok; v.onerror = bad; });
-  const frames = new Array(nFrames);
-  const off = new OffscreenCanvas(v.videoWidth, v.videoHeight);
-  const ctx = off.getContext('2d');
-  for (let i = 0; i < nFrames; i += 1) {
-    v.currentTime = (i + 0.5) / 25;
-    await new Promise((ok) => { v.onseeked = ok; });
-    ctx.drawImage(v, 0, 0);
-    frames[i] = await createImageBitmap(off);
+  const ab = await (await fetch(url)).arrayBuffer();
+  const { codec, description, samples } = demux(ab);
+
+  const ordered = [...samples].sort((a, b) => a.cts - b.cts);
+  const slot = new Map(ordered.map((s, i) => [s.cts, i])); // cts -> presentation index
+  const frames = new Array(ordered.length);
+
+  let decoded = 0;
+  const dec = new VideoDecoder({
+    output: (f) => {
+      const i = slot.get(f.timestamp);
+      if (i === undefined) { f.close(); return; } // unexpected ts — drop, don't guess
+      frames[i] = f;                              // VideoFrame draws directly to canvas
+      decoded += 1;
+    },
+    error: (e) => { status(`decode error: ${e.message}`); },
+  });
+  dec.configure({ codec, description, optimizeForLatency: false });
+
+  for (const s of samples) {           // feed in DECODE order
+    dec.decode(new EncodedVideoChunk({
+      type: s.sync ? 'key' : 'delta',
+      timestamp: s.cts,
+      duration: s.duration,
+      data: new Uint8Array(ab, s.offset, s.size),
+    }));
+  }
+  await dec.flush();
+  dec.close();
+
+  if (decoded !== ordered.length) {
+    throw new Error(`clip ${url}: decoded ${decoded}/${ordered.length} frames`);
+  }
+  if (nFrames && decoded !== nFrames) {
+    console.warn(`clip ${url}: plan says ${nFrames} frames, file has ${decoded}`);
   }
   return frames;
 }
 
 $('go').onclick = async () => {
+  if (!CAN_PLAN) {
+    status('WebCodecs unavailable — this client needs it for frame-exact decode; '
+      + 'such a browser should be routed to mode=full instead.');
+    return;
+  }
   status('fetching fixture + plan…');
   const { doc, wav } = await fixture();
   const body = JSON.stringify({
