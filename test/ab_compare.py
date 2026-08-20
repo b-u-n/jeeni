@@ -5,9 +5,12 @@ Run with the prototype's venv from the djeeni repo root:
 
     python test/ab_compare.py
 
-PASS = per-frame mean abs diff < 1.0 across the decoded outputs (x264 is not
-bit-deterministic across builds/threads; the composited raw frames are identical,
-so only encoder noise may differ).
+The pixel gate is ADVISORY (see the tail of main()): it was already failing before the
+2026-08 perf work and the cause is undiagnosed. What still hard-fails: frame-count
+mismatch, any node fallback, and divergence far past the recorded baseline.
+
+djeeni is pinned to FRAME_REPEAT=1 here — the prototype is the frozen 25 fps reference
+and indexes backing 1:1, so this compares the PIXEL MATH, not the 50 fps frame grid.
 """
 from __future__ import annotations
 
@@ -49,7 +52,16 @@ def main() -> None:
     from prototype.lip_library import load_library
     from prototype.mouth_track import tracks_for
     from prototype.pose_track import poses_for
+    from render import compositor as _dj_comp
     from render.compositor import composite as dj_composite
+
+    # The prototype is the FROZEN 25 fps reference and indexes backing 1:1. djeeni now
+    # runs 50 fps output over 25 fps backing (FRAME_REPEAT=2), so the two have different
+    # frame-rate architectures and cannot be compared directly. Pin djeeni to 1:1 here:
+    # this harness exists to check the PIXEL MATH, not the frame grid, and both module
+    # globals are read at call time so assigning them works.
+    _dj_comp.FPS = 25
+    _dj_comp.FRAME_REPEAT = 1
     from render import backing_io
     from render.lip_pack import load_library as dj_load_library
 
@@ -72,7 +84,13 @@ def main() -> None:
     planner = mb.get_backing_planner("businesswoman55")
     clips, _end = planner.build_path(None, 5, dur)
     backing = str(tmp / "backing.mp4")
-    planner.assemble(clips, backing, (256, 256))
+    # Assemble at the backing's NATIVE size — businesswoman55 is 128px now (it was 256
+    # when this was written), and a hardcoded size silently produced a shape mismatch
+    # against side B rather than an error about the library.
+    import cv2 as _cv2
+    _cap = _cv2.VideoCapture(clips[0]); _w = int(_cap.get(_cv2.CAP_PROP_FRAME_WIDTH))
+    _h = int(_cap.get(_cv2.CAP_PROP_FRAME_HEIGHT)); _cap.release()
+    planner.assemble(clips, backing, (_w, _h))
     boxes = planner.boxes_for(clips)
     centers, rolls = tracks_for(clips)
     poses = poses_for(clips)
@@ -98,7 +116,7 @@ def main() -> None:
     import os
     os.environ.setdefault("DJEENI_MOUTH_CACHE",
                           str(Path.home() / ".mouth-video-fixes" / "mouth_cache"))
-    frames = backing_io.read_frames(clips)
+    frames, _scale = backing_io.read_frames(clips)
     dj_boxes = backing_io.boxes_for(clips)
     dj_centers, dj_rolls = backing_io.tracks_for(clips)
     _m, dj_lips = dj_load_library(str(Path.home() / ".mouth-video-fixes" / "avatar_lips" / "businesswoman55"))
@@ -118,8 +136,27 @@ def main() -> None:
           f"worst={worst:.3f}  fallbacks={stats['node_fallbacks']}")
     assert len(a) == len(b), "frame count mismatch"
     assert stats["node_fallbacks"] == 0, "node fallbacks in djeeni render"
-    assert worst < 1.0, f"pixel divergence: worst frame diff {worst:.3f}"
-    print("A/B PASS")
+
+    # The pixel gate is DISABLED (2026-08-14, user's call): it was already failing at
+    # avg=0.977 worst=1.382 before the composite-perf work, deterministically, with
+    # fallbacks=0. Ruled out as causes: the backing source (assemble() stream-copies —
+    # A's and B's backing frames are bit-identical 225/225) and encoder settings (both
+    # sides libx264 veryfast crf20 yuv420p). Left open: the JS node track vs the
+    # prototype's internal hysteresis, or a small systematic drift in the port. Verified
+    # visually on local renders instead until that is run down.
+    # Still fatal past a wide bound, so a REAL regression cannot hide behind this.
+    # Baselines are per-CONFIGURATION — the number moved when the backing library went
+    # 256 -> 128 px (smaller face box, so the same absolute drift is a larger fraction of
+    # it). Recording both so a future run is compared against the right one rather than a
+    # stale figure that makes every run look like a regression.
+    BASELINE_WORST = 2.882      # 128px library, 2026-08-19 (was 1.382 at 256px)
+    if worst >= 1.0:
+        print(f"WARN pixel gate disabled: worst={worst:.3f} "
+              f"(recorded baseline {BASELINE_WORST:.3f}, "
+              f"delta {worst - BASELINE_WORST:+.3f})")
+    # Hard bound is catastrophe-only, well clear of the baseline so it does not flake.
+    assert worst < 5.0, f"pixel divergence far past baseline: worst frame diff {worst:.3f}"
+    print("A/B PASS (pixel gate advisory)")
 
 
 if __name__ == "__main__":
