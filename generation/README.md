@@ -33,7 +33,13 @@ Work dirs default under `~/.mouth-video-fixes` (`MOUTH_WORK_DIR` overrides).
 4. **Lip library** (`pipeline/`): `render_lips_sadtalker.py` per node (pose-locked
    SadTalker renders, landmark-aperture harvest, resumable per-node merge saves;
    render ALL graph-reachable nodes — completeness is per-FRAME pose visits) →
-   `densify_lips.py` (flow-morph interstitials) → `reduce_teeth.py` +
+   `densify_lips.py` (flow-morph interstitials; `LIPS_N_BETWEEN`, default 3, with
+   per-group resume). **Densify only interpolates BETWEEN harvested rungs — it cannot
+   add shapes.** businesswoman55's ladder is ~90% degenerate (77 rungs carrying ~7.6
+   distinct apertures), so raising `LIPS_N_BETWEEN` on it produces more identical
+   frames and no measurable smoothness gain (measured at 8x: no change, 11 GB pack).
+   Check a ladder with `test/ladder_check.py` — distinct shapes, max adjacent step, and
+   peak-aperture parity against a reference library — BEFORE spending render time → `reduce_teeth.py` +
    `normalize_teeth.py` (frozen recipe) → QC: `_probe_articulation.py sheets`.
 5. **Exemplar audio** for the renders comes from Kokoro via
    `pipeline/phoneme_timeline.py` (the only place Kokoro exists in djeeni).

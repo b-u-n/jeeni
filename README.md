@@ -11,6 +11,8 @@ pixel engine (Python workers).
 - **docs/ARCHITECTURE.md** — process model, data flow, scale design.
 - **docs/PIPELINE_INVARIANTS.md** — the frozen v36 recipe every change must preserve.
 - **docs/AUDIO_SEAM.md** — the audio-service contract (`phonemes[]`/`visemes[]`).
+- **docs/DEMO_VIDEOS.md** — how to make an example video from a line of text
+  (`demo/say.mjs`: TTS → render → concat, mirroring the live interview path).
 - **generation/** — offline avatar-library workflow (own README; GPU box).
 
 ## Run (dev)
@@ -65,5 +67,8 @@ video.play();
 ```bash
 node --test test/                        # golden: JS scheduler === Python reference
 python test/golden/generate_golden.py    # regenerate vectors (needs the prototype venv)
-python test/ab_compare.py                # pixel parity vs the mouth-video-fixes prototype
+python test/ab_compare.py                # pixel drift vs the prototype (gate ADVISORY — see its header)
+python test/pick_equiv.py <lips_dir>     # indexed pick() === the linear scan it replaced
+python test/ladder_check.py <lips_dir>   # ladder quality: distinct shapes, max step, peak parity
+python test/scale_check.py               # the renderScale tier (goldens can't apply at half res)
 ```

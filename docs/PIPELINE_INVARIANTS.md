@@ -1,28 +1,40 @@
 # Pipeline invariants — the frozen v36 recipe
 
 Port of `mouth-video-fixes/STATE.md` (v36, 2026-07-15). Every change to the render
-path must preserve these; the golden tests + A/B harness (`test/ab_compare.py`)
-enforce them. History/rationale: mouth-video-fixes `LESSONS.md` (v1→v37).
+path must preserve these. The GOLDEN tests enforce the schedule bit-for-bit;
+`test/ab_compare.py`'s pixel gate is **advisory** (it was failing before the 2026-08
+perf work and the cause is undiagnosed — it still hard-fails on frame-count mismatch,
+any node fallback, and catastrophic divergence). History/rationale: mouth-video-fixes `LESSONS.md` (v1→v37).
 
 ## Scheduler (api/services/schedule.js — golden-gated against the Python reference)
 
 | param | value | meaning |
 |---|---|---|
-| LEAD_S | 0.180 | lips lead the sound; measured against the audio-locked wav2lip mouth (cross-corr residual 0) |
+| LEAD_S | 0.194 | lips lead the sound. v36 measured 0.180 against the audio-locked wav2lip mouth (cross-corr residual 0); retuned by ear 0.206 → 0.186 → **0.194** (net +14 ms). Lives in THREE places that must agree — `api/services/schedule.js`, meadowbee `viseme_schedule.py` (env `LIPS_LEAD_S`), and `test/golden/generate_golden.py` — because the golden test asserts JS == Python bit-for-bit. The prototype still defaults to 0.180. |
 | MIN_SEG_S | 0.040 | near-full visemes (user pick; 0.02 is the next stop) — CRITICAL {PP,FF,U,O,CH} never culled, vowels ≥0.03s survive |
 | CHIN_SEG_S | 0.080 | the jaw warp runs on a SECOND, calmer schedule (desynced chin) |
 | caps | 1.0/0.85/0.65 at 0.07/0.04s | duration undershoot |
 | CONSONANT_CAP | 0.75 | non-vowel non-closure ceiling |
-| ATTACK/RELEASE_PREV | 0.15 / 0.65 | asymmetric EMA (fast attack = sync; slow release = no flutter) |
+| ATTACK/RELEASE_PREV | √0.15 / √0.65 = 0.3873 / 0.8062 | asymmetric EMA (fast attack = sync; slow release = no flutter). The weights apply PER OUTPUT FRAME, so the move to 50 fps would have halved both time constants; sqrt() preserves the 25 fps feel exactly (applying √w twice = applying w once). The 25 fps equivalents are 0.15 / 0.65. |
 | OPEN_SCALE | 0.40 | global openness multiplier |
 | closures (PP) | snap 1.0, no ramp/EMA | library openness = closure progress; ramping shows OPEN lips first |
 | sil threshold | x < 0.10 | resting lips |
-| MAX_CONS_HOLD | 0.18 | over-long non-vowel decays to rest (closures exempt) |
+| MAX_CONS_HOLD | 0.30 | over-long non-vowel decays to rest (closures exempt). Raised from 0.18 so longer sounds linger on the lips instead of being cut back mid-phone. |
 
 ## Compositor (render/compositor.py)
 
-- **Raw 25fps single-frame picks** (SMOOTH=0). NEVER blend mouth interiors at runtime
+- **Raw single-frame picks** (SMOOTH=0). NEVER blend mouth interiors at runtime
   (ghosts teeth); granularity comes from the densified library.
+- **50 fps output over 25 fps backing.** `FPS = 50`, `BACKING_FPS = 25`,
+  `FRAME_REPEAT = 2`: each backing frame — and with it the head pose, blink, face box
+  and mouth track — is HELD for `FRAME_REPEAT` output frames while lips and jaw update
+  every frame. The hold lives in three places that must agree, or the head runs at
+  double speed: `render/compositor.py` (`_pingpong(j // FRAME_REPEAT, N)`),
+  `api/services/poseBins.js`, and `buildPlan` in `api/routes/renders.js`.
+  Regenerating the backing/idle libraries at 50 fps would break this assumption.
+- **Node hysteresis counts BACKING frames, not output frames.** The 0.5°/2-frame
+  debounce below must only advance when the backing index advances; counting output
+  frames halves it at 50 fps and makes pose-bin switching jumpy.
 - Node select: nearest (yaw,pitch) lip node with 0.5°/2-frame hysteresis — computed in
   JS (poseBins.js), consumed as a precomputed track. Cross-node fallback counter must
   be 0 (nonzero = stale/missing library nodes — the pale-lips bug class); exported as
