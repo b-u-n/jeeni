@@ -6,7 +6,7 @@
  *
  * All math is plain IEEE-754 double ops in the same order as Python ⇒ bit-identical.
  */
-import { MISAKI_TO_VISEME, SKIP, VOWELS, CLOSURES, CRITICAL } from './visemeMap.js';
+import { MISAKI_TO_VISEME, SKIP, VOWELS, CLOSURES, CRITICAL, VISEMES } from './visemeMap.js';
 
 // Output frame rate. The BACKING clips are 25 fps and that is fixed by the library, so
 // at 50 the compositor holds each backing frame for FRAME_REPEAT output frames: the head
@@ -21,6 +21,53 @@ export const FRAME_REPEAT = FPS / BACKING_FPS;
 // Must stay in step with meadowbee viseme_schedule.py and the mouth-video-fixes
 // prototype — test/schedule.test.js asserts this JS matches the Python bit-for-bit.
 export const LEAD_S = 0.194;
+
+// ── Lead jitter ──────────────────────────────────────────────────────────────────────
+// A single fixed lead starts every sound exactly the same distance ahead of the audio,
+// which is mechanically perfect and slightly inhuman. These add a ONE-SIDED offset on top
+// of LEAD_S, so the effective lead per sound lands in [0.194, 0.195] at the defaults.
+//   VISEME  fixed per viseme IDENTITY (ordering INVERTED from the raw hash, see leadJitter)
+//   RANDOM  wobble per SEGMENT INSTANCE
+// Ported from meadowbee viseme_schedule.py and must stay bit-identical to it: the u01
+// mixer below is splitmix64, so it needs BigInt — Number would lose the low bits on the
+// 64-bit multiplies and the two implementations would silently diverge.
+// Tuning history: 0.002+0.002 was too much, the per-viseme ordering was then inverted, and
+// 0.0005+0.0005 is the accepted value (ear-checked 2026-08-24).
+// Set both to 0 for the old deterministic single-lead behaviour.
+export const LEAD_JITTER_VISEME_S = 0.0005;
+export const LEAD_JITTER_RANDOM_S = 0.0005;
+
+const M64 = (1n << 64n) - 1n;
+
+/** Deterministic [0,1) from a BigInt (splitmix64 finalizer). Matches Python `_u01`. */
+function u01(n) {
+  let x = n & M64;
+  x = ((x ^ (x >> 30n)) * 0xBF58476D1CE4E5B9n) & M64;
+  x = ((x ^ (x >> 27n)) * 0x94D049BB133111EBn) & M64;
+  x ^= x >> 31n;
+  return Number(x & 0xFFFFFFFFn) / 4294967296;
+}
+
+// Fixed per-viseme seed, resolved once. Stable VISEMES ordering gives each shape a
+// repeatable seed without depending on string hashing.
+const VISEME_SEED = new Map(
+  VISEMES.map((v, i) => [v, BigInt(i) * 0x9E3779B1n + 0x165667B1n]),
+);
+
+const JITTER_CACHE = new Map();
+
+/** One-sided lead offset in seconds: viseme-identity term + per-segment wobble. */
+function leadJitter(viseme, segIndex) {
+  const key = viseme + '|' + segIndex;
+  const hit = JITTER_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const seed = VISEME_SEED.get(viseme) ?? 0n;
+  const v = (1.0 - u01(seed)) * LEAD_JITTER_VISEME_S;
+  const r = u01(seed ^ (BigInt(segIndex + 1) * 0x2545F4914F6CDD1Dn)) * LEAD_JITTER_RANDOM_S;
+  const out = v + r;
+  JITTER_CACHE.set(key, out);
+  return out;
+}
 export const MIN_SEG_S = 0.040; // v32: near-full visemes (user pick; 0.02 fallback stop)
 export const CHIN_SEG_S = 0.080; // v33: jaw warp runs on this calmer cull
 export const RAMP_S = 0.060;
@@ -150,7 +197,10 @@ export function sampleFrames(segs, nFrames, fps = FPS, leadS = LEAD_S) {
       raw.push(['sil', 0.0]);
     } else {
       const seg = segs[si];
-      raw.push([seg.viseme, envelopeAt(seg, t) * segCap(seg)]);
+      // Jitter shifts only where the ENVELOPE is sampled, not which segment was selected
+      // above — so `si` stays monotonic and viseme identity is untouched.
+      const tj = t + leadJitter(seg.viseme, si);
+      raw.push([seg.viseme, envelopeAt(seg, tj) * segCap(seg)]);
     }
   }
 
@@ -180,10 +230,10 @@ export function sampleFrames(segs, nFrames, fps = FPS, leadS = LEAD_S) {
  * @param {Phone[]} phones @param {number} audioSeconds
  * @returns {{schedule: FrameLip[], chinSchedule: FrameLip[], nFrames: number}}
  */
-export function buildSchedules(phones, audioSeconds, fps = FPS) {
+export function buildSchedules(phones, audioSeconds, fps = FPS, leadS = LEAD_S) {
   const n = Math.max(1, Math.ceil(audioSeconds * fps));
-  const schedule = sampleFrames(phonesToSegments(phones), n, fps);
-  const chinSchedule = sampleFrames(phonesToSegments(phones, CHIN_SEG_S), n, fps);
+  const schedule = sampleFrames(phonesToSegments(phones), n, fps, leadS);
+  const chinSchedule = sampleFrames(phonesToSegments(phones, CHIN_SEG_S), n, fps, leadS);
   return { schedule, chinSchedule, nFrames: n };
 }
 

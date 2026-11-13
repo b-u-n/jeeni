@@ -29,6 +29,12 @@ npm run dev
 node test/post_fixture.js > out.mp4
 ```
 
+## Avatars
+
+- `businesswoman55`: photoreal, the live meadowbee interviewer.
+- `bunny`: cartoon, built from a raster puppet rig in `E:/git/video-avatars/bunny`. The library is in `djeeni_avatar/backing` + `djeeni_avatar/lips` (1176 clips). Serve it with `DJEENI_AVATARS=bunny` (that repo's `build_all.sh` runs it on :5757). Its lips.json sets `lead_s` 0.034 and `weld: false`, so clients send plain phonemes. The env-dir override applies to every avatar, so locally one djeeni serves one of them; prod gets the bunny via `generation.publish` + `DJEENI_AVATARS`.
+- `npm test` fails on Node 24 (it won't take a bare directory); run `node --test test/schedule.test.js`.
+
 ## API
 
 - `POST /v1/renders?mode=stream|full|plan` — see docs/AUDIO_SEAM.md for the body.

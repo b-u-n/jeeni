@@ -55,6 +55,11 @@ def main() -> None:
     vs.ATTACK_PREV = math.sqrt(0.15)     # 25fps 0.15, sqrt keeps the feel at 2x rate
     vs.RELEASE_PREV = math.sqrt(0.65)    # 25fps 0.65
     vs.MAX_CONS_HOLD = 0.30              # was 0.18 — longer sounds linger
+    # Lead jitter: the prototype defaults these OFF (it is the frozen v36 reference), the
+    # runtimes ship them on, so set them here or the vectors would describe an unjittered
+    # schedule and parity would fail for the wrong reason.
+    vs.LEAD_JITTER_VISEME_S = 0.0005
+    vs.LEAD_JITTER_RANDOM_S = 0.0005
 
     n = max(1, math.ceil(dur * FPS))
     sched = vs.sample_frames(vs.phones_to_segments(phones), n, fps=FPS, lead_s=LEAD_S)

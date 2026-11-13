@@ -94,11 +94,11 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
   let chinSchedule;
   let nFrames;
   if (body.phonemes) {
-    ({ schedule, chinSchedule, nFrames } = buildSchedules(body.phonemes, durationS));
+    ({ schedule, chinSchedule, nFrames } = buildSchedules(body.phonemes, durationS, FPS, avatar.leadS));
   } else {
     nFrames = Math.max(1, Math.ceil(durationS * FPS));
-    schedule = sampleFrames(visemesToSegments(body.visemes), nFrames);
-    chinSchedule = sampleFrames(visemesToSegments(body.visemes, CHIN_SEG_S), nFrames);
+    schedule = sampleFrames(visemesToSegments(body.visemes), nFrames, FPS, avatar.leadS);
+    chinSchedule = sampleFrames(visemesToSegments(body.visemes, CHIN_SEG_S), nFrames, FPS, avatar.leadS);
   }
 
   const seed = Number.isFinite(Number(body.seed)) ? Number(body.seed) : contentSeed(body);
@@ -120,7 +120,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
     endNode,
     durationS,
     audioPath,
-    cacheKey: renderKey(body, audioSha, seed, renderScale),
+    cacheKey: renderKey(body, audioSha, seed, renderScale, avatar.leadS),
     cacheable: body.cache !== false,
     job: {
       id,

@@ -13,6 +13,7 @@
 import fs from 'fs';
 import path from 'path';
 import config from '../utils/config.js';
+import { LEAD_S } from './schedule.js';
 import { gcsEnabled, readObject, downloadTo } from '../utils/gcs.js';
 
 /** name -> {name, backingDir, lipsDir, manifest, angles, homeNode, clipSecs, dLevels, index} */
@@ -130,9 +131,11 @@ export async function bootLibraries() {
     // not the backing angles (same 12 head nodes for businesswoman55, but the lip
     // manifest is authoritative). Only the key is kept; the frames stay in Python.
     let lipNodes = [];
+    let leadS = LEAD_S;
     try {
       const lm = JSON.parse(fs.readFileSync(path.join(dirs.lipsDir, 'lips.json'), 'utf8'));
       lipNodes = lm.nodes || [];
+      if (Number.isFinite(Number(lm.lead_s))) leadS = Number(lm.lead_s);
     } catch {
       console.error(`[libraries] '${name}': lips.json unreadable — node track will be single-bin`);
     }
@@ -161,9 +164,9 @@ export async function bootLibraries() {
       tracks = JSON.parse(fs.readFileSync(path.join(dirs.lipsDir, 'tracks.json'), 'utf8'));
     } catch { /* tracks not merged */ }
 
-    registry.set(name, { name, ...dirs, ...backing, lipNodes, lipIndex, atlases, tracks });
+    registry.set(name, { name, ...dirs, ...backing, lipNodes, leadS, lipIndex, atlases, tracks });
     console.info(`[libraries] loaded '${name}': ${backing.manifest.clips.length} clips, `
-      + `${backing.angles.length} nodes, d-levels [${backing.dLevels.join(',')}]`);
+      + `${backing.angles.length} nodes, d-levels [${backing.dLevels.join(',')}], lead ${leadS}s`);
   }
 }
 

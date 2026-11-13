@@ -227,8 +227,9 @@ def composite(
                 core = np.clip((dist - 0.30 * dmax) / (0.15 * dmax), 0.0, 1.0)[..., None]
             else:
                 core = np.zeros((H, W, 1), np.float32)
-            weld = cv2.GaussianBlur(box, (k, k), 0) - cv2.GaussianBlur(pr, (k, k), 0)
-            pr += weld * (1.0 - core)
+            if lf[2].get("weld", True):   # per-entry opt-out: flat/cartoon art has no lighting to weld (bunny lips.json)
+                weld = cv2.GaussianBlur(box, (k, k), 0) - cv2.GaussianBlur(pr, (k, k), 0)
+                pr += weld * (1.0 - core)
             bg[y1:y2, x1:x2] = np.clip(m * pr + (1 - m) * box, 0, 255).astype(np.uint8)
             # bg is C-contiguous (it starts as frames[i].copy()), so hand ffmpeg the
             # buffer directly — tobytes() copied the whole frame on every write.

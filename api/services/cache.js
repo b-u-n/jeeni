@@ -6,6 +6,7 @@
  */
 import crypto from 'crypto';
 import { uploadRender, renderCacheUrl } from '../utils/gcs.js';
+import { LEAD_S } from './schedule.js';
 
 // v36-2: renderScale entered the key. The added array element already changes every
 // hash; the version bump makes the invalidation explicit and auditable. These MUST
@@ -21,7 +22,7 @@ export const PIPELINE_VERSION = 'v36-2';
  *   rendered with, not body.renderScale, or a request that inherits the server default
  *   collides with one that was rendered under a different default.
  */
-export function renderKey(body, audioSha, seed, renderScale) {
+export function renderKey(body, audioSha, seed, renderScale, leadS) {
   const h = crypto.createHash('sha256').update(JSON.stringify([
     PIPELINE_VERSION,
     body.avatar || 'businesswoman55',
@@ -33,6 +34,7 @@ export function renderKey(body, audioSha, seed, renderScale) {
     body.mouthGain ?? 1.0,
     Boolean(body.degrade),
     Number(renderScale),
+    ...(leadS != null && leadS !== LEAD_S ? [Number(leadS)] : []),
   ])).digest('hex');
   return `renders/${h}.mp4`;
 }

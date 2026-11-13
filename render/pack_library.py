@@ -69,6 +69,7 @@ def pack(lips_dir: str, out_dir: str | None = None) -> Path:
         "nodes": manifest.get("nodes"),
         "size": manifest.get("size"),
         "mouth_width": manifest.get("mouth_width"),   # per-library horizontal mouth scale (crop-FOV correction)
+        "lead_s": manifest.get("lead_s"),             # per-avatar mouth lead (libraries.js reads it from lips.json)
         "entries": index,
     }))
     print(f"packed {len(index)} entries, {offset / 1e9:.2f} GB -> {out / 'lips.pack'}")
