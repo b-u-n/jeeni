@@ -31,7 +31,24 @@ any node fallback, and catastrophic divergence). History/rationale: mouth-video-
   every frame. The hold lives in three places that must agree, or the head runs at
   double speed: `render/compositor.py` (`_pingpong(j // FRAME_REPEAT, N)`),
   `api/services/poseBins.js`, and `buildPlan` in `api/routes/renders.js`.
-  Regenerating the backing/idle libraries at 50 fps would break this assumption.
+  The hold is per library: `clips.json` `"fps"` (default 25) sets
+  `frameRepeat = FPS / fps` (`libraries.frameRepeatOf`; must divide 50). It is passed to
+  `nodeTrack`, to `buildPlan`, and to the worker job as `frameRepeat`, and it goes into the
+  cache key when it is not 2. A 50 fps library (the bunny's SVG library) gets
+  `frameRepeat = 1`, so the head moves every output frame. The node hysteresis still
+  counts backing frames, which at 50 fps makes the debounce 40 ms instead of 80 ms.
+- **Per-library encode quality.** `clips.json` `"qp"` (optional) switches the x264 encode from
+  CRF 20 to a constant QP with no B-frames, through the job's `qp`, and goes into the cache key
+  (degrade renders keep CRF 28). Why (bunny, 2026-11-17): at 128 px, rate-controlled x264
+  re-quantises flat-art outlines differently frame to frame, so the whole silhouette jittered
+  ±0.14 px while the backing was still (CRF 20 max 0.51 px, CRF 10 0.31). QP 2 without B-frames:
+  max 0.08 px at ~0.8 Mbps, High profile. QP 0 is better still but is High 4:4:4 Predictive,
+  which browsers don't decode.
+- **Supersampled lip warp.** A lips.json entry with `"ss": N` ships its sprite at N× the box
+  size; the compositor warps it at N× and INTER_AREA-downsamples. Without it the bilinear
+  sub-pixel warp makes crisp flat-art mouths sharpen and soften as the head moves.
+  Boxes must keep a CONSTANT size per library (round the origin, add a rounded size): rounding
+  both ends flips the size ±1 px and rescales the mouth ~3% on those frames.
 - **Node hysteresis counts BACKING frames, not output frames.** The 0.5°/2-frame
   debounce below must only advance when the backing index advances; counting output
   frames halves it at 50 fps and makes pose-bin switching jumpy.

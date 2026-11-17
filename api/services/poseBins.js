@@ -43,7 +43,7 @@ export function posesFor(avatar, clips) {
  * @param {number} nBacking backing frame count
  * @returns {number[]} node index per output frame
  */
-export function nodeTrack(nodes, poses, nFrames, nBacking) {
+export function nodeTrack(nodes, poses, nFrames, nBacking, frameRepeat = FRAME_REPEAT) {
   const pingpong = (i, n) => {
     if (n <= 1) return 0;
     const per = 2 * n - 2;
@@ -72,7 +72,7 @@ export function nodeTrack(nodes, poses, nFrames, nBacking) {
   const out = [];
   let prevI = -1;
   for (let j = 0; j < nFrames; j += 1) {
-    const i = pingpong(Math.floor(j / FRAME_REPEAT), nBacking);
+    const i = pingpong(Math.floor(j / frameRepeat), nBacking);
     // The hysteresis counts BACKING frames, not output frames. While a backing frame is
     // held (FRAME_REPEAT output frames at 50fps) the head pose is literally unchanged,
     // so running the confirm again would halve the documented 0.5deg/2-frame debounce

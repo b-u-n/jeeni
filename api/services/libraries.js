@@ -13,7 +13,7 @@
 import fs from 'fs';
 import path from 'path';
 import config from '../utils/config.js';
-import { LEAD_S } from './schedule.js';
+import { LEAD_S, FPS, FRAME_REPEAT } from './schedule.js';
 import { gcsEnabled, readObject, downloadTo } from '../utils/gcs.js';
 
 /** name -> {name, backingDir, lipsDir, manifest, angles, homeNode, clipSecs, dLevels, index} */
@@ -46,10 +46,19 @@ function loadBackingManifest(backingDir) {
     manifest: man,
     angles: man.angles,
     clipSecs: Number(man.clip_secs ?? 3.0),
+    frameRepeat: frameRepeatOf(man),
+    qp: man.qp == null ? null : Number(man.qp),
     dLevels: [...ds].sort((a, b) => a - b),
     index,
     homeNode,
   };
+}
+
+export function frameRepeatOf(man) {
+  if (man.fps == null) return FRAME_REPEAT;
+  const r = FPS / Number(man.fps);
+  if (!Number.isInteger(r) || r < 1) throw new Error(`backing fps ${man.fps} does not divide output fps ${FPS}`);
+  return r;
 }
 
 function resolveDirs(name) {

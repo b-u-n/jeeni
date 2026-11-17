@@ -39,7 +39,7 @@ def _pingpong(i: int, n: int) -> int:
     return k if k < n else per - k
 
 
-def _open_ffmpeg(audio_path: str, output_path: str | None, w: int, h: int, degrade: bool):
+def _open_ffmpeg(audio_path: str, output_path: str | None, w: int, h: int, degrade: bool, qp: int | None = None):
     """output_path=None → fragmented MP4 (CMAF) on stdout: empty_moov emits the init
     segment immediately, frag_keyframe + GOP 12 → one fragment per 0.48s, zerolatency
     (no B-frames) for MSE-appendable low-latency chunks. Else: whole faststart file."""
@@ -54,7 +54,9 @@ def _open_ffmpeg(audio_path: str, output_path: str | None, w: int, h: int, degra
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
         "-i", audio_path, *vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast",
+        *(["-qp", str(qp), "-bf", "0"] if qp is not None and not degrade else ["-crf", crf]),
+        "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
     ]
     if output_path is None:
@@ -82,6 +84,8 @@ def composite(
     mouth_rolls: np.ndarray,      # per backing frame, degrees
     mouth_gain: float = 1.0,
     degrade: bool = False,
+    frame_repeat: int = FRAME_REPEAT,
+    qp: int | None = None,              # constant x264 QP, no B-frames (clips.json "qp"); None = CRF 20   # output frames per backing frame (FPS / library fps)
     on_chunk=None,                # stream mode: called with each ffmpeg stdout chunk;
                                   # blocking here backpressures the whole pipeline
 ) -> dict:
@@ -89,7 +93,7 @@ def composite(
     N = len(frames)
     h, w = frames[0].shape[:2]
     lip_pack.FALLBACKS = 0
-    ffmpeg = _open_ffmpeg(audio_path, output_path, w, h, degrade)
+    ffmpeg = _open_ffmpeg(audio_path, output_path, w, h, degrade, qp)
 
     # Stream mode: relay ffmpeg's stdout from a thread — writing frames to stdin
     # while nobody drains stdout would deadlock once the OS pipe fills.
@@ -119,14 +123,17 @@ def composite(
             # Backing advances at BACKING_FPS: each backing frame (head pose, blink,
             # box, mouth track) is held for FRAME_REPEAT output frames while the lips
             # and jaw update every frame. Must match poseBins.nodeTrack.
-            i = _pingpong(j // FRAME_REPEAT, N)
+            i = _pingpong(j // frame_repeat, N)
             bg = frames[i].copy()
             y1, y2, x1, x2 = boxes[i]
             H, W = y2 - y1, x2 - x1
+            H0, W0 = H, W
             nd = node_track[j]
 
             def _prep(lf):
                 p, pmask, ex = lf
+                ss = int(ex.get("ss", 1))
+                W, H = W0 * ss, H0 * ss
                 pr = cv2.resize(p, (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
                 if pmask is not None:
                     # masks arrive as raw uint8 (mmap view or PNG); normalize BEFORE
@@ -140,7 +147,7 @@ def composite(
                     sx, sy = W / sw, H / sh
                     src_pt = (float(ex["mouth"][0]) * sx, float(ex["mouth"][1]) * sy)
                     tgt = mouth_centers[min(i, len(mouth_centers) - 1)]
-                    tgt_pt = (float(tgt[0]) - x1, float(tgt[1]) - y1)
+                    tgt_pt = ((float(tgt[0]) - x1) * ss, (float(tgt[1]) - y1) * ss)
                     d_roll = 0.0
                     if "roll" in ex:
                         d_roll = float(mouth_rolls[min(i, len(mouth_rolls) - 1)]) - float(ex["roll"])
@@ -163,6 +170,9 @@ def composite(
                                         borderMode=cv2.BORDER_REPLICATE)
                     mm = cv2.warpAffine(mm, M, (W, H), flags=cv2.INTER_LINEAR,
                                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+                if ss > 1:
+                    pr = cv2.resize(pr, (W0, H0), interpolation=cv2.INTER_AREA)
+                    mm = cv2.resize(mm, (W0, H0), interpolation=cv2.INTER_AREA)
                 return pr, mm
 
             lf = pick(lip_frames, nd, lip["v"], lip["o"])

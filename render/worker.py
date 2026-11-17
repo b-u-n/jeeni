@@ -25,7 +25,7 @@ import traceback
 import cv2
 
 from . import backing_io
-from .compositor import composite
+from .compositor import FRAME_REPEAT, composite
 from .lip_pack import load_library
 
 _out = sys.stdout.buffer
@@ -88,6 +88,8 @@ def main() -> None:
                 mouth_rolls=rolls,
                 mouth_gain=float(job.get("mouthGain", 1.0)),
                 degrade=bool(job.get("degrade", False)),
+                frame_repeat=int(job.get("frameRepeat", FRAME_REPEAT)),
+                qp=(int(job["qp"]) if job.get("qp") is not None else None),
                 on_chunk=(lambda b: emit(b"F", b)) if job.get("outPath") is None else None,
             )
             emit_json({"id": job.get("id"), "ok": True, "stats": stats})

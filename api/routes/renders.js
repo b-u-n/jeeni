@@ -13,7 +13,7 @@ import config from '../utils/config.js';
 import { gcsEnabled } from '../utils/gcs.js';
 import { renderKey, lookup, store } from '../services/cache.js';
 import { getAvatar } from '../services/libraries.js';
-import { buildSchedules, visemesToSegments, sampleFrames, CHIN_SEG_S, FPS, FRAME_REPEAT } from '../services/schedule.js';
+import { buildSchedules, visemesToSegments, sampleFrames, CHIN_SEG_S, FPS } from '../services/schedule.js';
 import { buildPath } from '../services/planner.js';
 import { posesFor, nodeTrack } from '../services/poseBins.js';
 import { pickEntry, restSpreads, lipAffine } from '../services/warp.js';
@@ -107,7 +107,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
   const poses = posesFor(avatar, clips);
   const nBacking = clips.length * Number(avatar.manifest.nframes ?? 75);
   const nodes = avatar.lipNodes || [];
-  const track = nodeTrack(nodes.length ? nodes : [[0, 0, 0]], poses, nFrames, nBacking);
+  const track = nodeTrack(nodes.length ? nodes : [[0, 0, 0]], poses, nFrames, nBacking, avatar.frameRepeat);
   const renderScale = renderScaleOf(body);   // resolve ONCE — job and cache key must agree
 
   return {
@@ -120,7 +120,7 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
     endNode,
     durationS,
     audioPath,
-    cacheKey: renderKey(body, audioSha, seed, renderScale, avatar.leadS),
+    cacheKey: renderKey(body, audioSha, seed, renderScale, avatar.leadS, avatar.frameRepeat, avatar.qp),
     cacheable: body.cache !== false,
     job: {
       id,
@@ -133,6 +133,8 @@ export async function prepareJob(body, id, { needAudio = true } = {}) {
       mouthGain: Number(body.mouthGain ?? 1.0),
       degrade: Boolean(body.degrade),
       renderScale,
+      frameRepeat: avatar.frameRepeat,
+      ...(avatar.qp != null ? { qp: avatar.qp } : {}),
     },
   };
 }
@@ -182,7 +184,7 @@ function buildPlan(prep) {
   for (let j = 0; j < nFrames; j += 1) {
     // Same hold as the compositor: backing advances at BACKING_FPS while the plan's
     // per-frame lip picks run at FPS.
-    const i = pingpong(Math.floor(j / FRAME_REPEAT), nBacking);
+    const i = pingpong(Math.floor(j / avatar.frameRepeat), nBacking);
     const ci = Math.min(Math.floor(i / nPer), clips.length - 1);
     const fi = Math.min(i - ci * nPer, nPer - 1);
     const t = clipTracks[ci];
