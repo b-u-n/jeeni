@@ -33,6 +33,7 @@ node test/post_fixture.js > out.mp4
 
 - `businesswoman55`: photoreal, the live meadowbee interviewer.
 - `bunny`: cartoon, built from a raster puppet rig in `E:/git/video-avatars/bunny`. The library is in `djeeni_avatar/backing` + `djeeni_avatar/lips` (1176 clips). Serve it with `DJEENI_AVATARS=bunny` (that repo's `build_all.sh` runs it on :5757). Its lips.json sets `lead_s` 0.034 and `weld: false`, so clients send plain phonemes. The env-dir override applies to every avatar, so locally one djeeni serves one of them; prod gets the bunny via `generation.publish` + `DJEENI_AVATARS`.
+- `bwdee`: cartoon tie-dye chick with a beak, built with the character kit in `E:/git/video-avatars/kit/` (notes in `E:/git/video-avatars/bwdee/README.md`). The library is in `E:/git/video-avatars/bwdee/djeeni_avatar_128s/{backing,lips}`: 1176 clips, 128 px, 25 fps. It's a raster shrink with no SVG redraw. Its lips.json sets `lead_s` 0.034, `weld: false` and `ss: 4`, and its clips.json sets `fps` 25 and `qp` 2, the same as the bunny. `hello` measured +20 ms. Her +1.5-semitone voice pitch shift is applied at TTS time, upstream of djeeni.
 - `npm test` fails on Node 24 (it won't take a bare directory); run `node --test test/schedule.test.js`.
 
 ## API
